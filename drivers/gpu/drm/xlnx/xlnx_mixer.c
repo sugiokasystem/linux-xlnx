@@ -2288,7 +2288,10 @@ static void xlnx_mix_plane_atomic_update(struct drm_plane *plane,
 				      plane->state->src_w >> 16,
 				      plane->state->src_h >> 16);
 	if (ret) {
-		DRM_ERROR("failed to mode-set a plane\n");
+		static int __err_count;
+
+		if (__err_count < 10)
+			DRM_ERROR("failed to mode-set a plane (%d)\n", ++__err_count);
 		return;
 	}
 	/* synchronize plane->format with the current FB's format for DMA config */
