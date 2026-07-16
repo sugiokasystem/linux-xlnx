@@ -1050,6 +1050,57 @@ static int xlnx_mix_mark_layer_inactive(struct xlnx_mix_plane *plane)
 	return 0;
 }
 
+/**
+ * xlnx_mix_plane_set_fid - Tag a DMA descriptor with its field ID
+ * @base_plane: DRM plane being committed
+ * @chan: frame buffer read DMA channel of this sub-plane
+ * @desc: DMA descriptor about to be submitted
+ *
+ * In an interlaced mode every framebuffer holds a single field.  The frame
+ * buffer read IP drives its field_id output from the field ID programmed on the
+ * descriptor, and that output is wired to the SDI TX fid input, so this tag is
+ * what makes the TX emit the two fields in the right order.
+ *
+ * The field itself is only known from the DRM_MODE_FB_ALTERNATE_{TOP,BOTTOM}
+ * framebuffer flags -- nothing else in the atomic state carries it.
+ */
+static void xlnx_mix_plane_set_fid(struct drm_plane *base_plane,
+				   struct dma_chan *chan,
+				   struct dma_async_tx_descriptor *desc)
+{
+	struct drm_plane_state *state = base_plane->state;
+	u32 fid;
+
+	if (!state || !state->crtc || !state->fb || !state->crtc->state)
+		return;
+
+	if (!(state->crtc->state->adjusted_mode.flags &
+	      DRM_MODE_FLAG_INTERLACE))
+		return;
+
+	/*
+	 * Framebuffer DMA Reader sends the first field twice, which causes the
+	 * following fields out of order. The fid is reverted to restore the
+	 * order (same inversion as xlnx_pl_disp).
+	 */
+	if (state->fb->flags & DRM_MODE_FB_ALTERNATE_TOP) {
+		fid = 0;
+	} else if (state->fb->flags & DRM_MODE_FB_ALTERNATE_BOTTOM) {
+		fid = 1;
+	} else {
+		/*
+		 * Without a field flag the parity cannot be recovered here.
+		 * Guessing per frame (e.g. toggling) would silently desync for
+		 * good on a single dropped frame, so keep it deterministic and
+		 * say so instead.
+		 */
+		DRM_WARN_ONCE("mixer: interlaced mode but framebuffer has no DRM_MODE_FB_ALTERNATE_{TOP,BOTTOM} flag; field order will be wrong\n");
+		fid = 0;
+	}
+
+	xilinx_xdma_set_fid(chan, desc, fid);
+}
+
 /* apply mode to plane pipe */
 static void xlnx_mix_plane_commit(struct drm_plane *base_plane)
 {
@@ -1072,6 +1123,7 @@ static void xlnx_mix_plane_commit(struct drm_plane *base_plane)
 				DRM_ERROR("failed to prepare DMA descriptor\n");
 				return;
 			}
+			xlnx_mix_plane_set_fid(base_plane, dma->chan, desc);
 			dmaengine_submit(desc);
 			dma_async_issue_pending(dma->chan);
 		}
