@@ -1538,6 +1538,20 @@ static void xlnx_sdi_encoder_atomic_mode_set(struct drm_encoder *encoder,
 			xlnx_sdi_gt_reset(sdi);
 	}
 
+	/*
+	 * PicXO genlocks the TX line-rate clock to the RX reference, so the
+	 * clk_set_rate + GT reset above is skipped for the PicXO case -- but a
+	 * line-rate change (3G-SDI 1080p59.94 <-> HD-SDI 1080i59.94) still needs
+	 * the GT re-initialised at the newly selected rate, otherwise PicXO never
+	 * locks (it sees a 2:1 ratio against the interlaced 74.175 MHz recovered
+	 * clock) and the SDI output stays black until a full board reset.  Pulse
+	 * the GT reset through the optional phy-reset GPIO; with no such GPIO the
+	 * guard falls through and behaviour is unchanged.  The RESETDONE handshake
+	 * is waited on later in xlnx_sdi_commit().
+	 */
+	if (rate_changed && sdi->picxo_enabled && sdi->gt_rst_gpio)
+		xlnx_sdi_gt_reset(sdi);
+
 	/* ST352 payload composition and write to all streams */
 	payload = xlnx_sdi_calc_st352_payld(sdi, adjusted_mode);
 	dev_dbg(sdi->dev, "payload : %08x\n", payload);
