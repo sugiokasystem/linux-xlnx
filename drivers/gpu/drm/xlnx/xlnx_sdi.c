@@ -22,6 +22,7 @@
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/media-bus-format.h>
 #include <linux/of_device.h>
 #include <linux/of_graph.h>
@@ -264,6 +265,9 @@ struct xlnx_sdi_props {
  * @cur_clk: Pixel clock of the mode last programmed, in kHz
  * @cur_stream_bpc: Value of @stream_bpc last programmed
  * @dynamic_bpc: Enables dynamic bits-per-component configuration
+ * @flow_err_start: jiffies at the start of the current AXI4-Stream error burst
+ * @flow_err_count: errors counted since @flow_err_start
+ * @flow_err_masked: overflow/underflow reporting is masked in IER_STAT
  */
 struct xlnx_sdi {
 	struct drm_encoder encoder;
@@ -304,6 +308,9 @@ struct xlnx_sdi {
 	int cur_clk;
 	enum color_depths cur_stream_bpc;
 	bool dynamic_bpc;
+	unsigned long flow_err_start;
+	unsigned int flow_err_count;
+	bool flow_err_masked;
 };
 
 /**
@@ -452,6 +459,67 @@ static void xlnx_sdi_set_eotf(struct xlnx_sdi *sdi)
  *
  * This is the compact GT ready interrupt.
  */
+/*
+ * AXI4-Stream flow errors, and why they have to be maskable.
+ *
+ * A starved (underflow) or over-run (overflow) stream input raises this interrupt
+ * once per line and keeps raising it for as long as the condition lasts -- which
+ * is FOREVER when whatever should be feeding the video mixer has simply gone
+ * away: a kmssink whose process exited, a frame buffer reader nobody restarted,
+ * an in-line chroma resampler left idle after a bitstream change.
+ *
+ * Rate-limiting the message is not enough.  printk suppression hides the text,
+ * but the threaded handler still runs on every interrupt, and at the rate this
+ * core raises them that owns a CPU outright.  Measured on ds-007 (VM-410HD):
+ * 1.5 M invocations in 3 s, rcu_sched self-detected stall, and then a hung_task
+ * panic once jbd2 had been unable to commit for 120 s.  Killing a GStreamer
+ * pass-through was enough to trigger it.  Userspace must not be able to take the
+ * SoC down by exiting, so a flood has to end in silence rather than in a panic.
+ *
+ * Treat a sustained flood as "the source is gone" and mask the two flow errors in
+ * IER_STAT.  Everything else stays enabled: xlnx_sdi_commit() waits on the GT
+ * reset-done event and the vsync interrupt drives set_eotf().  The mask is undone
+ * by xlnx_sdi_set_display_enable(), which rewrites IER_STAT wholesale, so the next
+ * modeset re-arms reporting on its own.
+ *
+ * The threshold is deliberately far above any legitimate transient.  On this board
+ * a modeset costs about 2 underflows and starting a pass-through pipeline about 30,
+ * while a real storm reaches 2000 in a few milliseconds.
+ */
+#define XSDI_FLOW_ERR_BURST	2000
+#define XSDI_FLOW_ERR_WINDOW	msecs_to_jiffies(200)
+
+static void xlnx_sdi_flow_error(struct xlnx_sdi *sdi, u32 stat)
+{
+	unsigned long now = jiffies;
+
+	if (stat & XSDI_OVERFLOW_INTR)
+		dev_err_ratelimited(sdi->dev, "AXI-4 Stream Overflow error\n");
+	if (stat & XSDI_UNDERFLOW_INTR)
+		dev_err_ratelimited(sdi->dev, "AXI-4 Stream Underflow error\n");
+
+	/* First error, or the previous burst died out: start a new window. */
+	if (!sdi->flow_err_count ||
+	    time_after(now, sdi->flow_err_start + XSDI_FLOW_ERR_WINDOW)) {
+		sdi->flow_err_start = now;
+		sdi->flow_err_count = 1;
+		return;
+	}
+
+	if (++sdi->flow_err_count < XSDI_FLOW_ERR_BURST)
+		return;
+
+	xlnx_sdi_writel(sdi->base, XSDI_TX_IER_STAT,
+			XSDI_IER_EN_MASK & ~(XSDI_OVERFLOW_INTR |
+					     XSDI_UNDERFLOW_INTR));
+	sdi->flow_err_masked = true;
+	dev_err(sdi->dev,
+		"AXI-4 Stream flow errors will not stop (%u in %u ms); masking the interrupt.\n",
+		sdi->flow_err_count, jiffies_to_msecs(now - sdi->flow_err_start));
+	dev_err(sdi->dev,
+		"The SDI TX has no valid input -- whatever feeds the video mixer has stopped. Reporting re-arms on the next modeset.\n");
+}
+
 static irqreturn_t xlnx_sdi_irq_handler(int irq, void *data)
 {
 	struct xlnx_sdi *sdi = (struct xlnx_sdi *)data;
@@ -465,10 +533,8 @@ static irqreturn_t xlnx_sdi_irq_handler(int irq, void *data)
 		dev_dbg(sdi->dev, "GT reset interrupt received\n");
 	if (reg & XSDI_TX_CE_ALIGN_ERR_INTR)
 		dev_err_ratelimited(sdi->dev, "SDI SD CE align error\n");
-	if (reg & XSDI_OVERFLOW_INTR)
-		dev_err_ratelimited(sdi->dev, "AXI-4 Stream Overflow error\n");
-	if (reg & XSDI_UNDERFLOW_INTR)
-		dev_err_ratelimited(sdi->dev, "AXI-4 Stream Underflow error\n");
+	if (reg & (XSDI_OVERFLOW_INTR | XSDI_UNDERFLOW_INTR))
+		xlnx_sdi_flow_error(sdi, reg);
 	xlnx_sdi_writel(sdi->base, XSDI_TX_ISR_STAT,
 			reg & ~(XSDI_AXI4S_VID_LOCK_INTR));
 
@@ -1189,6 +1255,17 @@ static void xlnx_sdi_setup(struct xlnx_sdi *sdi)
 	}
 
 	xlnx_sdi_writel(sdi->base, XSDI_TX_MDL_CTRL, reg);
+	/*
+	 * This rewrites IER_STAT wholesale, so it is also where a flow-error mask
+	 * put in by xlnx_sdi_flow_error() is lifted.  Clear the burst counter with
+	 * it, otherwise the first error of the next stream would land inside the
+	 * old window.
+	 */
+	if (sdi->flow_err_masked) {
+		sdi->flow_err_masked = false;
+		dev_info(sdi->dev, "AXI-4 Stream flow error reporting re-armed\n");
+	}
+	sdi->flow_err_count = 0;
 	xlnx_sdi_writel(sdi->base, XSDI_TX_IER_STAT, XSDI_IER_EN_MASK);
 	xlnx_sdi_writel(sdi->base, XSDI_TX_GLBL_IER, 1);
 	xlnx_stc_reset(sdi->base);
