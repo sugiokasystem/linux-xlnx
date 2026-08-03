@@ -2704,8 +2704,15 @@ static int xlnx_mix_dt_dp_bridge(struct device *dev, struct xlnx_mix *mixer)
 	if (disp_node) {
 		mixer->disp_bridge = of_xlnx_bridge_get(disp_node);
 		if (!mixer->disp_bridge) {
-			dev_info(dev, "Didn't get disp bridge instance\n");
-			return -1;
+			/*
+			 * The bridge is named but not registered yet.  Defer
+			 * rather than continue without it: an in-line bridge
+			 * (e.g. a chroma resampler) that is never programmed
+			 * does not just blank the picture, it leaves the CRTC
+			 * with a dead stream on the first modeset.
+			 */
+			dev_info(dev, "disp bridge not registered yet, deferring\n");
+			return -EPROBE_DEFER;
 		}
 	} else {
 		dev_info(dev, "disp bridge property not present\n");
@@ -3239,6 +3246,7 @@ static void xlnx_mix_crtc_dpms(struct drm_crtc *base_crtc, int dpms)
 		xlnx_mix_plane_dpms(base_crtc->primary, dpms);
 		xlnx_mix_dpms(mixer, dpms);
 		xlnx_bridge_disable(mixer->vtc_bridge);
+		xlnx_bridge_disable(mixer->disp_bridge);
 		if (mixer->pixel_clock_enabled) {
 			clk_disable_unprepare(mixer->pixel_clock);
 			mixer->pixel_clock_enabled = false;

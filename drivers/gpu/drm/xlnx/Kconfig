@@ -177,6 +177,17 @@ config DRM_XLNX_BRIDGE_CSC
 	  The driver provides set/get resolution and color format
 	  functionality through bridge layer.
 
+config DRM_XLNX_BRIDGE_CRESAMPLE
+	tristate "Xilinx DRM VPSS Chroma Resampler Driver"
+	depends on DRM_XLNX_BRIDGE
+	help
+	  DRM bridge driver for a VPSS built as a single vertical chroma
+	  resampler (VCRESAMPLE_ONLY topology), placed between a CRTC's
+	  frame buffer reader and its display subsystem, e.g. so that the
+	  Video Mixer's master layer can fetch 4:2:0 from memory while its
+	  stream input stays 4:2:2.  The CRTC programs it on every modeset
+	  through the bridge layer.
+
 config DRM_XLNX_BRIDGE_SCALER
 	tristate "Xilinx DRM Scaler Driver"
 	depends on DRM_XLNX_BRIDGE
