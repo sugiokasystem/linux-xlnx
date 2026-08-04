@@ -111,22 +111,33 @@ static irqreturn_t xtract_irq_handler(int irq, void *dev_id)
 	struct dev_ctx *ctx = dev_id;
 
 	irq_sts = ioread32(ctx->base + XSDIAUD_INT_STS_REG_OFFSET);
-	active_grps = ioread32(ctx->base + XSDIAUD_ACTIVE_GRP_REG_OFFSET);
-	if ((irq_sts & XSDIAUD_EXT_AUDSTS_UPDATE_MASK) &&
-	    (active_grps & XSDIAUD_EXT_GROUP_1_STS_MASK)) {
-		writel(XSDIAUD_EXT_AUDSTS_UPDATE_MASK,
-		       ctx->base + XSDIAUD_INT_STS_REG_OFFSET);
-		irq_en = ioread32(ctx->base + XSDIAUD_INT_EN_REG_OFFSET);
-		/* Disable further interrupts. sample rate status got updated*/
-		writel(irq_en & ~XSDIAUD_EXT_AUDSTS_UPDATE_MASK,
-		       ctx->base + XSDIAUD_INT_EN_REG_OFFSET);
+	if (!(irq_sts & XSDIAUD_EXT_AUDSTS_UPDATE_MASK))
+		return IRQ_NONE;
 
+	active_grps = ioread32(ctx->base + XSDIAUD_ACTIVE_GRP_REG_OFFSET);
+
+	/*
+	 * Quiet the source before deciding what the update means.  The line is
+	 * level triggered, so returning IRQ_NONE with it still asserted -- which
+	 * is what this did whenever the update arrived with no active group,
+	 * i.e. on every open of an input without embedded audio -- storms until
+	 * the spurious-irq detector disables the irq for the rest of the boot.
+	 * After that no open can ever see the update again, so one open at the
+	 * wrong moment used to cost audio permanently.  Mask first, then ack:
+	 * the source is quiet either way before the line is sampled again.
+	 */
+	irq_en = ioread32(ctx->base + XSDIAUD_INT_EN_REG_OFFSET);
+	writel(irq_en & ~XSDIAUD_EXT_AUDSTS_UPDATE_MASK,
+	       ctx->base + XSDIAUD_INT_EN_REG_OFFSET);
+	writel(XSDIAUD_EXT_AUDSTS_UPDATE_MASK,
+	       ctx->base + XSDIAUD_INT_STS_REG_OFFSET);
+
+	if (active_grps & XSDIAUD_EXT_GROUP_1_STS_MASK) {
 		ctx->rx_srate_updated = true;
 		wake_up_interruptible(&ctx->srate_q);
-		return IRQ_HANDLED;
 	}
 
-	return IRQ_NONE;
+	return IRQ_HANDLED;
 }
 
 static void audio_enable(void __iomem *aud_base)
@@ -175,6 +186,11 @@ static int xlnx_sdi_rx_pcm_startup(struct snd_pcm_substream *substream,
 	unsigned long jiffies = msecs_to_jiffies(CH_STATUS_UPDATE_TIMEOUT);
 
 	audio_enable(base);
+	/*
+	 * A handler that ran after the previous open had already given up would
+	 * leave this set, and this open would then take the wakeup as its own.
+	 */
+	ctx->rx_srate_updated = false;
 	writel(XSDIAUD_EXT_AUDSTS_UPDATE_MASK,
 	       ctx->base + XSDIAUD_INT_EN_REG_OFFSET);
 	err = wait_event_interruptible_timeout(ctx->srate_q,
@@ -182,7 +198,13 @@ static int xlnx_sdi_rx_pcm_startup(struct snd_pcm_substream *substream,
 					       jiffies);
 
 	if (!err) {
-		dev_err(ctx->dev, "Didn't get valid audio property update\n");
+		/*
+		 * The handler runs on every open now, and only wakes us when
+		 * group 1 is active, so a timeout means the extractor is not
+		 * receiving embedded audio -- say that rather than blaming a
+		 * property update the caller cannot do anything about.
+		 */
+		dev_err(ctx->dev, "no embedded audio in the SDI input\n");
 		return -EINVAL;
 	}
 	ctx->rx_srate_updated = false;
