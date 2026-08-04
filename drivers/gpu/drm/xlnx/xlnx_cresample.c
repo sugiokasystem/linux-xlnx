@@ -85,6 +85,8 @@
  * @width: input width, from set_input()
  * @height: input FRAME height, from set_input()
  * @fmt_in: XVidC input color format, from set_input()'s bus format
+ * @bypass_gpio: routes the stream around this core, 0 = through it, 1 = around
+ * @bypass: last set_input() asked for the path that skips this core
  * @interlaced: last set_timing() carried DISPLAY_FLAGS_INTERLACED
  * @max_width: xlnx,max-cols, 0 if absent
  * @max_height: xlnx,max-rows, 0 if absent
@@ -94,10 +96,12 @@ struct xlnx_cresample {
 	void __iomem *base;
 	struct clk *aclk;
 	struct gpio_desc *rst_gpio;
+	struct gpio_desc *bypass_gpio;
 	struct xlnx_bridge bridge;
 	u32 width;
 	u32 height;
 	u32 fmt_in;
+	bool bypass;
 	bool interlaced;
 	u32 max_width;
 	u32 max_height;
@@ -118,12 +122,26 @@ static int xlnx_cresample_bridge_set_input(struct xlnx_bridge *bridge,
 	if (cres->max_height && height > cres->max_height)
 		return -EINVAL;
 
+	/*
+	 * A 4:2:0 reader needs the resampling this core exists for; a 4:2:2 one
+	 * is already in the format the mixer wants and only needs to get past
+	 * it.  The core has no internal bypass -- feeding it 4:2:2 stalls the
+	 * stream and the SDI TX underflows -- so "past it" means the external
+	 * mux, and without that mux a 4:2:2 reader simply cannot be used.
+	 */
 	switch (bus_fmt) {
 	case MEDIA_BUS_FMT_VYYUYY8_1X24:
 		fmt_in = XCRES_CSF_YCRCB_420;
+		cres->bypass = false;
 		break;
 	case MEDIA_BUS_FMT_UYVY8_1X16:
 		fmt_in = XCRES_CSF_YCRCB_422;
+		if (!cres->bypass_gpio) {
+			dev_dbg(cres->dev,
+				"4:2:2 input needs the bypass mux, which this board does not wire\n");
+			return -EINVAL;
+		}
+		cres->bypass = true;
 		break;
 	default:
 		dev_dbg(cres->dev, "unsupported input bus format 0x%x\n",
@@ -161,6 +179,22 @@ static int xlnx_cresample_bridge_enable(struct xlnx_bridge *bridge)
 
 	if (cres->interlaced)
 		height /= 2;
+
+	/*
+	 * Both this and disable() only ever run with the stream stopped, which
+	 * is the only safe moment to move the mux: swinging it under traffic
+	 * leaves the mixer without an input for a moment and the SDI TX answers
+	 * that with an underflow interrupt per line.
+	 */
+	if (cres->bypass) {
+		writel(0, cres->base + XCRES_AP_CTRL);
+		gpiod_set_value_cansleep(cres->bypass_gpio, 1);
+		dev_dbg(cres->dev, "bypassed: %ux%u 4:2:2 straight to the mixer\n",
+			cres->width, height);
+		return 0;
+	}
+	if (cres->bypass_gpio)
+		gpiod_set_value_cansleep(cres->bypass_gpio, 0);
 
 	if (cres->rst_gpio) {
 		gpiod_set_value_cansleep(cres->rst_gpio, 1);
@@ -228,6 +262,16 @@ static int xlnx_cresample_probe(struct platform_device *pdev)
 	if (!cres->rst_gpio)
 		dev_warn(dev,
 			 "no reset-gpios: the core cannot be re-synchronized after a mid-stream disruption (wire the AXIS reset in the block design)\n");
+
+	/*
+	 * Optional: block designs without the mux keep working exactly as
+	 * before, they just cannot offer a 4:2:2 reader.  Start on the path
+	 * through the core so the default matches those boards.
+	 */
+	cres->bypass_gpio = devm_gpiod_get_optional(dev, "bypass", GPIOD_OUT_LOW);
+	if (IS_ERR(cres->bypass_gpio))
+		return dev_err_probe(dev, PTR_ERR(cres->bypass_gpio),
+				     "failed to get bypass gpio\n");
 
 	platform_set_drvdata(pdev, cres);
 
