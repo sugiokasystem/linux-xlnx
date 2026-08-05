@@ -158,6 +158,45 @@ static void audio_disable(void __iomem *aud_base)
 	writel(val, aud_base + XSDIAUD_CNTRL_REG_OFFSET);
 }
 
+/*
+ * Does the SDI input carry embedded audio right now?  The extract core keeps the
+ * answer in ACTIVE_GRP as long as it is enabled, so this is a plain register read
+ * -- no interrupt, no wait, and nothing that disturbs a capture that is running.
+ */
+static bool xtract_audio_present(struct dev_ctx *ctx)
+{
+	u32 active_grps = ioread32(ctx->base + XSDIAUD_ACTIVE_GRP_REG_OFFSET);
+
+	return !!(active_grps & XSDIAUD_EXT_GROUP_1_STS_MASK);
+}
+
+/*
+ * The question userspace actually wants answered before it opens the capture PCM.
+ * Without it the only way to ask is to open and see the open fail, and an app that
+ * wants to notice audio appearing on an input has to keep asking -- which is a
+ * failed open every few seconds, each one several lines of kernel log, forever.
+ *
+ * Only the extract instance grows this attribute (see probe), so a userspace glob
+ * over the v_uhdsdi_audio devices picks the right one without knowing addresses.
+ */
+static ssize_t audio_present_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct dev_ctx *ctx = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", xtract_audio_present(ctx));
+}
+static DEVICE_ATTR_RO(audio_present);
+
+static struct attribute *xtract_attrs[] = {
+	&dev_attr_audio_present.attr,
+	NULL,
+};
+
+static const struct attribute_group xtract_group = {
+	.attrs = xtract_attrs,
+};
+
 static void audio_reset_core(void __iomem *aud_base, bool reset)
 {
 	u32 val;
@@ -186,6 +225,18 @@ static int xlnx_sdi_rx_pcm_startup(struct snd_pcm_substream *substream,
 	unsigned long jiffies = msecs_to_jiffies(CH_STATUS_UPDATE_TIMEOUT);
 
 	audio_enable(base);
+
+	/*
+	 * The core has been enabled since probe, so an input that already carries
+	 * audio says so in ACTIVE_GRP and there is nothing to wait for.  Taking
+	 * that shortcut also keeps this open off the status-update interrupt
+	 * entirely -- that line is level triggered and has a history of storming
+	 * (see xtract_irq_handler).  The wait below is only for the case where
+	 * the core has not had time to see a group yet.
+	 */
+	if (xtract_audio_present(ctx))
+		goto locked;
+
 	/*
 	 * A handler that ran after the previous open had already given up would
 	 * leave this set, and this open would then take the wakeup as its own.
@@ -209,6 +260,7 @@ static int xlnx_sdi_rx_pcm_startup(struct snd_pcm_substream *substream,
 	}
 	ctx->rx_srate_updated = false;
 
+locked:
 	val = ioread32(base + XSDIAUD_EXT_SRATE_STS_REG_OFFSET);
 	/* As both channels contain same sample rate, read either of them */
 	switch (val & CHAN_ID_1) {
@@ -231,11 +283,15 @@ static int xlnx_sdi_rx_pcm_startup(struct snd_pcm_substream *substream,
 static void xlnx_sdi_rx_pcm_shutdown(struct snd_pcm_substream *substream,
 				     struct snd_soc_dai *dai)
 {
-	struct dev_ctx *ctx = dev_get_drvdata(dai->dev);
-
-	audio_disable(ctx->base);
-
-	dev_info(dai->dev, " sdi rx audio disabled\n");
+	/*
+	 * The extract core is deliberately LEFT ENABLED (it is brought up in probe
+	 * and only stopped on remove).  Disabling it here would blind ACTIVE_GRP --
+	 * i.e. audio_present would read 0 for an input that does carry audio -- from
+	 * the first capture that stops until the next one starts, which is exactly
+	 * the window userspace polls to notice audio coming back.  Nothing consumes
+	 * the extracted stream while no capture is open; it simply idles.
+	 */
+	dev_dbg(dai->dev, " sdi rx capture closed\n");
 }
 
 static int xlnx_sdi_tx_pcm_startup(struct snd_pcm_substream *substream,
@@ -455,6 +511,8 @@ static int xlnx_sdi_audio_probe(struct platform_device *pdev)
 		return PTR_ERR(ctx->base);
 
 	ctx->dev = &pdev->dev;
+	/* before any sysfs attribute is added: a read may land as soon as it exists */
+	dev_set_drvdata(&pdev->dev, ctx);
 
 	val = ioread32(ctx->base + XSDIAUD_GUI_PARAM_REG_OFFSET);
 	if (val & BIT(6)) {
@@ -490,6 +548,12 @@ static int xlnx_sdi_audio_probe(struct platform_device *pdev)
 		}
 
 		init_waitqueue_head(&ctx->srate_q);
+
+		ret = devm_device_add_group(&pdev->dev, &xtract_group);
+		if (ret) {
+			dev_err(&pdev->dev, "couldn't add sysfs attributes\n");
+			return ret;
+		}
 
 		snd_dai = &xlnx_sdi_rx_dai;
 	} else {
@@ -547,6 +611,15 @@ static int xlnx_sdi_audio_probe(struct platform_device *pdev)
 
 	audio_reset_core(ctx->base, true);
 	audio_reset_core(ctx->base, false);
+
+	/*
+	 * Run the extract core from here on, so ACTIVE_GRP -- and with it the
+	 * audio_present attribute -- answers for the live input whether or not a
+	 * capture is open.  The core only parses the audio packets already in the
+	 * SDI stream; with no capture there is no DMA and nothing consumes them.
+	 */
+	if (ctx->mode == EXTRACT)
+		audio_enable(ctx->base);
 
 	dev_info(&pdev->dev, "xlnx sdi codec dai component registered\n");
 	return 0;
