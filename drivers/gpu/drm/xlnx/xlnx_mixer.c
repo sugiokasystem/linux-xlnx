@@ -406,6 +406,8 @@ struct xlnx_mix_layer_data {
  *  layer
  * @tile_fmt: Enables tile format support for memory layers when set
  * @csc_enabled: Indicates that colorimetry coefficients are programmable
+ * @csc_enc: Colorimetry encoding the coefficient banks currently hold
+ * @csc_range: Colorimetry range the coefficient banks currently hold
  * @max_layer_width: Max possible width for any layer on this Mixer
  * @max_layer_height: Max possible height for any layer on this Mixer
  * @max_logo_layer_width: Min possible width for any layer on this Mixer
@@ -441,6 +443,8 @@ struct xlnx_mix_hw {
 	bool                three_planes_prop;
 	bool                tile_fmt;
 	u32		    csc_enabled;
+	enum drm_color_encoding csc_enc;
+	enum drm_color_range	csc_range;
 	u32                 max_layer_width;
 	u32                 max_layer_height;
 	u32                 max_logo_layer_width;
@@ -759,56 +763,85 @@ static inline void xlnx_mix_clear_intr_status(struct xlnx_mix_hw *mixer,
 
 /**
  * xlnx_mix_set_yuv2_rgb_coeff - Programs yuv to rgb coeffiecients
- * @plane: Xilinx drm plane object
+ * @mixer: Mixer core instance to program
  * @enc: Colorimetry encoding scheme
  * @range: Colorimetry range
  * Programs the colorimetry coefficients required for yuv to rgb
  * conversion.
  */
-static void xlnx_mix_set_yuv2_rgb_coeff(struct xlnx_mix_plane *plane,
+static void xlnx_mix_set_yuv2_rgb_coeff(struct xlnx_mix_hw *mixer,
 					enum drm_color_encoding enc,
 					enum drm_color_range range)
 {
-	struct xlnx_mix *mixer = plane->mixer;
 	u32 i;
-	u32 bpc_scale = 1 << (mixer->mixer_hw.bg_layer_bpc - 8);
+	u32 bpc_scale = 1 << (mixer->bg_layer_bpc - 8);
 
 	for (i = 0; i < XVMIX_CSC_MATRIX_SIZE; i++)
-		reg_writel(mixer->mixer_hw.base, XVMIX_K00_1 + i * 8,
+		reg_writel(mixer->base, XVMIX_K00_1 + i * 8,
 			   xlnx_mix_yuv2rgb_coeffs[enc][range][i] *
 			   XVMIX_CSC_SCALE_FACTOR / XVMIX_CSC_DIVISOR);
 
 	for (i = XVMIX_CSC_MATRIX_SIZE; i < XVMIX_CSC_COEFF_SIZE; i++)
-		reg_writel(mixer->mixer_hw.base, XVMIX_K00_1 + i * 8,
+		reg_writel(mixer->base, XVMIX_K00_1 + i * 8,
 			   (xlnx_mix_yuv2rgb_coeffs[enc][range][i] *
 			    bpc_scale));
 }
 
 /**
  * xlnx_mix_set_rgb2_yuv_coeff - Programs rgb to yuv coeffiecients
- * @plane: Xilinx drm plane object
+ * @mixer: Mixer core instance to program
  * @enc: Colorimetry encoding scheme
  * @range: Colorimetry range
  * Programs the colorimetry coefficients required for rgb to yuv
  * conversion.
  */
-static void xlnx_mix_set_rgb2_yuv_coeff(struct xlnx_mix_plane *plane,
+static void xlnx_mix_set_rgb2_yuv_coeff(struct xlnx_mix_hw *mixer,
 					enum drm_color_encoding enc,
 					enum drm_color_range range)
 {
-	struct xlnx_mix *mixer = plane->mixer;
 	u32 i;
-	u32 bpc_scale = 1 << (mixer->mixer_hw.bg_layer_bpc - 8);
+	u32 bpc_scale = 1 << (mixer->bg_layer_bpc - 8);
 
 	for (i = 0; i < XVMIX_CSC_MATRIX_SIZE; i++)
-		reg_writel(mixer->mixer_hw.base, XVMIX_K00_2 + i * 8,
+		reg_writel(mixer->base, XVMIX_K00_2 + i * 8,
 			   xlnx_mix_rgb2yuv_coeffs[enc][range][i] *
 			   XVMIX_CSC_SCALE_FACTOR / XVMIX_CSC_DIVISOR);
 
 	for (i = XVMIX_CSC_MATRIX_SIZE; i < XVMIX_CSC_COEFF_SIZE; i++)
-		reg_writel(mixer->mixer_hw.base, XVMIX_K00_2 + i * 8,
+		reg_writel(mixer->base, XVMIX_K00_2 + i * 8,
 			   (xlnx_mix_rgb2yuv_coeffs[enc][range][i] *
 			    bpc_scale));
+}
+
+/**
+ * xlnx_mix_set_csc_coeff - Load both colorimetry coefficient banks
+ * @mixer: Mixer core instance to program
+ * @enc: Colorimetry encoding scheme
+ * @range: Colorimetry range
+ *
+ * When the IP is built with the coefficient registers the banks ARE the
+ * conversion, not an override of it: out of reset they are all zero, so every
+ * colour the core converts comes out as the offsets alone.  That includes the
+ * internal background colour generator, which xlnx_mix_init() loads with RGB
+ * blue -- on a YCbCr core an unprogrammed bank turns it green.  So the banks
+ * have to be loaded before the core can produce a correct picture, not only
+ * when a plane is mode-set, and they have to be reloaded after every reset gpio
+ * toggle since that clears them again.
+ *
+ * The requested colorimetry is remembered so xlnx_mix_reset() can restore
+ * whatever the last plane asked for rather than falling back to the default.
+ */
+static void xlnx_mix_set_csc_coeff(struct xlnx_mix_hw *mixer,
+				   enum drm_color_encoding enc,
+				   enum drm_color_range range)
+{
+	if (!mixer->csc_enabled)
+		return;
+
+	mixer->csc_enc = enc;
+	mixer->csc_range = range;
+	xlnx_mix_set_yuv2_rgb_coeff(mixer, enc, range);
+	xlnx_mix_set_rgb2_yuv_coeff(mixer, enc, range);
 }
 
 /**
@@ -2201,24 +2234,18 @@ static int xlnx_mix_plane_mode_set(struct drm_plane *base_plane,
 				(plane->dma[0].xt.numf * stride);
 	}
 
-	if (mixer_hw->csc_enabled) {
-		/**
-		 * magic numbers of coefficient table for colorimetry
-		 * and range are derived from the following references:
-		 * [1] Rec. ITU-R BT.601-6
-		 * [2] Rec. ITU-R BT.709-5
-		 * [3] Rec. ITU-R BT.2020
-		 * [4] http://en.wikipedia.org/wiki/YCbCr
-		 * coefficient table supports BT601 / BT709 / BT2020 encoding
-		 * schemes and 16-235(limited) / 16-240(full) range.
-		 */
-		xlnx_mix_set_yuv2_rgb_coeff(plane,
-					    base_plane->state->color_encoding,
-					    base_plane->state->color_range);
-		xlnx_mix_set_rgb2_yuv_coeff(plane,
-					    base_plane->state->color_encoding,
-					    base_plane->state->color_range);
-	}
+	/**
+	 * magic numbers of coefficient table for colorimetry
+	 * and range are derived from the following references:
+	 * [1] Rec. ITU-R BT.601-6
+	 * [2] Rec. ITU-R BT.709-5
+	 * [3] Rec. ITU-R BT.2020
+	 * [4] http://en.wikipedia.org/wiki/YCbCr
+	 * coefficient table supports BT601 / BT709 / BT2020 encoding
+	 * schemes and 16-235(limited) / 16-240(full) range.
+	 */
+	xlnx_mix_set_csc_coeff(mixer_hw, base_plane->state->color_encoding,
+			       base_plane->state->color_range);
 
 	ret = xlnx_mix_set_plane(plane, fb, crtc_x, crtc_y, src_x, src_y,
 				 src_w, src_h);
@@ -3166,7 +3193,8 @@ static void xlnx_mix_reset(struct xlnx_mix *mixer)
 
 	gpiod_set_raw_value(mixer_hw->reset_gpio, 0);
 	gpiod_set_raw_value(mixer_hw->reset_gpio, 1);
-	/* restore layer properties and bg color after reset */
+	/* restore layer properties, colorimetry and bg color after reset */
+	xlnx_mix_set_csc_coeff(mixer_hw, mixer_hw->csc_enc, mixer_hw->csc_range);
 	xlnx_mix_set_bkg_col(mixer_hw, mixer_hw->bg_color);
 	xlnx_mix_plane_restore(mixer);
 	xlnx_mix_intrpt_enable_done(&mixer->mixer_hw);
@@ -3526,6 +3554,15 @@ static void xlnx_mix_init(struct xlnx_mix_hw *mixer)
 	xlnx_mix_layer_disable(mixer, mixer->max_layers);
 	xlnx_mix_set_active_area(mixer, layer_data->hw_config.max_width,
 				 layer_data->hw_config.max_height);
+	/*
+	 * The background colour is given to the core in RGB and converted by
+	 * the colorimetry banks, so those have to be loaded first or the
+	 * "blue" below leaves the core as green.  Default to the same
+	 * colorimetry xlnx_mix_attach_plane_prop() hands to the planes, so the
+	 * hardware and the plane properties agree before the first commit.
+	 */
+	xlnx_mix_set_csc_coeff(mixer, DRM_COLOR_YCBCR_BT709,
+			       DRM_COLOR_YCBCR_LIMITED_RANGE);
 	/* default to blue */
 	xlnx_mix_set_bkg_col(mixer, rgb_bg_clr);
 
