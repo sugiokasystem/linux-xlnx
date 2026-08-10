@@ -3627,6 +3627,16 @@ xlnx_mix_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	xlnx_mix_crtc_dpms(crtc, DRM_MODE_DPMS_ON);
 
+	/*
+	 * Moved here from atomic_begin.  drm_crtc_vblank_on() pairs with the
+	 * drm_crtc_vblank_off() in atomic_disable and belongs to the enable
+	 * path; atomic_begin runs on EVERY commit, and each call resets the
+	 * vblank timestamp/counter via drm_reset_vblank_timestamp() -- so any
+	 * client committing on this CRTC (the OSD overlay at 20 Hz) kept
+	 * re-initialising the vblank bookkeeping under the display.
+	 */
+	drm_crtc_vblank_on(crtc);
+
 	/* Delay of 3 vblank interval for timing gen to be stable */
 	vrefresh = ((adjusted_mode->clock * 1000) /
 		    (adjusted_mode->vtotal * adjusted_mode->htotal));
@@ -3669,7 +3679,6 @@ static void
 xlnx_mix_crtc_atomic_begin(struct drm_crtc *crtc,
 			   struct drm_atomic_state *state)
 {
-	drm_crtc_vblank_on(crtc);
 	/* Don't rely on vblank when disabling crtc */
 	if (crtc->state->event) {
 		struct xlnx_crtc *xcrtc = to_xlnx_crtc(crtc);
