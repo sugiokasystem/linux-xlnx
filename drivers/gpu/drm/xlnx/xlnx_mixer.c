@@ -308,6 +308,41 @@ MODULE_PARM_DESC(buf_defer_to_vblank,
  * must track it or the addresses are piling up unwritten.
  */
 /*
+ * Do not rewrite a layer register with the value it already holds.
+ *
+ * An overlay plane commit costs the master layer one output scan, and every
+ * property of the write has been ruled out from userspace: it is not the buffer
+ * address changing (a commit that hands back the SAME address through a second
+ * drm_framebuffer over the same buffer object costs exactly as much), not when
+ * the write happens (frame-done deferral above, and issuing the commit right
+ * after the vblank, both change nothing), not the atomic machinery (the legacy
+ * SetPlane path, which lands in xlnx_mix_plane_atomic_async_update() and writes
+ * the registers inline in the ioctl, costs the same), and not the client (one
+ * DRM fd shared with the video's kmssink behaves like two).  Measured on ds-007,
+ * 1080i59.94, 20 Hz updates, counted off the SDI TX loopback.
+ *
+ * What is left is the one asymmetry in xlnx_mix_set_plane(): the master layer
+ * never touches the layer window or the buffer address registers -- it writes
+ * the active area instead -- and the master's own 60 Hz commits are free.  So
+ * the suspect is the WRITE ITSELF, on the registers only an overlay writes.
+ *
+ * Each bit skips one group when the cached value already matches, so a run can
+ * attribute the cost rather than just remove it:
+ *   1  layer window   (STARTX/STARTY/WIDTH/HEIGHT/STRIDE)
+ *   2  buffer address (BUF1/BUF2/BUF3)
+ *   4  colorimetry coefficient banks
+ * Default 0 keeps the current behaviour, so the patch is inert until asked.
+ */
+#define XVMIX_SKIP_WINDOW	BIT(0)
+#define XVMIX_SKIP_BUF		BIT(1)
+#define XVMIX_SKIP_CSC		BIT(2)
+
+static unsigned int skip_unchanged;
+module_param(skip_unchanged, uint, 0644);
+MODULE_PARM_DESC(skip_unchanged,
+		 "Bitmask: skip rewriting unchanged 1=window 2=buffer 4=csc (default: 0)");
+
+/*
  * How long to let a streaming layer's source run before the layer is enabled.
  *
  * PG243: "Enable layers only when they start to receive video input on that
@@ -883,9 +918,18 @@ static void xlnx_mix_set_rgb2_yuv_coeff(struct xlnx_mix_hw *mixer,
  */
 static void xlnx_mix_set_csc_coeff(struct xlnx_mix_hw *mixer,
 				   enum drm_color_encoding enc,
-				   enum drm_color_range range)
+				   enum drm_color_range range, bool force)
 {
 	if (!mixer->csc_enabled)
+		return;
+
+	/*
+	 * force is for the two callers that must write whatever the cache says:
+	 * probe, where the hardware is unprogrammed, and reset, where the gpio
+	 * has just cleared the banks behind the driver's back.
+	 */
+	if (!force && (skip_unchanged & XVMIX_SKIP_CSC) &&
+	    mixer->csc_enc == enc && mixer->csc_range == range)
 		return;
 
 	mixer->csc_enc = enc;
@@ -1465,6 +1509,16 @@ static int xlnx_mix_set_layer_window(struct xlnx_mix_hw *mixer,
 		h_reg = XVMIX_LAYERHEIGHT_0_DATA;
 		s_reg = XVMIX_LAYERSTRIDE_0_DATA;
 
+		/* Nothing here moves for a fixed OSD, so this is the whole group. */
+		if ((skip_unchanged & XVMIX_SKIP_WINDOW) &&
+		    l_data->layer_regs.x_pos == x_pos &&
+		    l_data->layer_regs.y_pos == y_pos &&
+		    l_data->layer_regs.width == width &&
+		    l_data->layer_regs.height == height &&
+		    (l_data->hw_config.is_streaming ||
+		     l_data->layer_regs.stride == stride))
+			return 0;
+
 		off = id * XVMIX_REG_OFFSET;
 		reg_writel(mixer->base, (x_reg + off), x_pos);
 		reg_writel(mixer->base, (y_reg + off), y_pos);
@@ -1475,8 +1529,11 @@ static int xlnx_mix_set_layer_window(struct xlnx_mix_hw *mixer,
 		l_data->layer_regs.width = width;
 		l_data->layer_regs.height = height;
 
-		if (!l_data->hw_config.is_streaming)
+		if (!l_data->hw_config.is_streaming) {
 			reg_writel(mixer->base, (s_reg + off), stride);
+			/* Cached only now that something compares against it. */
+			l_data->layer_regs.stride = stride;
+		}
 		status = 0;
 	}
 	return status;
@@ -1797,6 +1854,14 @@ static int xlnx_mix_set_layer_buff_addr(struct xlnx_mix_hw *mixer,
 	align = mixer->ppc * 8;
 	if ((luma_addr % align) || (chroma_addr % align) || (chroma_addr2 % align))
 		return -EINVAL;
+
+	/* Compare BEFORE the cache below is overwritten with the new values. */
+	if ((skip_unchanged & XVMIX_SKIP_BUF) &&
+	    layer_data->layer_regs.buff_addr1 == luma_addr &&
+	    layer_data->layer_regs.buff_addr2 == chroma_addr &&
+	    (!(mixer->three_planes_prop && layer_data->hw_config.plane_3) ||
+	     layer_data->layer_regs.buff_addr3 == chroma_addr2))
+		return 0;
 
 	layer_data->layer_regs.buff_addr1 = luma_addr;
 	layer_data->layer_regs.buff_addr2 = chroma_addr;
@@ -2394,7 +2459,7 @@ static int xlnx_mix_plane_mode_set(struct drm_plane *base_plane,
 	 * schemes and 16-235(limited) / 16-240(full) range.
 	 */
 	xlnx_mix_set_csc_coeff(mixer_hw, base_plane->state->color_encoding,
-			       base_plane->state->color_range);
+			       base_plane->state->color_range, false);
 
 	ret = xlnx_mix_set_plane(plane, fb, crtc_x, crtc_y, src_x, src_y,
 				 src_w, src_h);
@@ -3361,7 +3426,7 @@ static void xlnx_mix_reset(struct xlnx_mix *mixer)
 	gpiod_set_raw_value(mixer_hw->reset_gpio, 0);
 	gpiod_set_raw_value(mixer_hw->reset_gpio, 1);
 	/* restore layer properties, colorimetry and bg color after reset */
-	xlnx_mix_set_csc_coeff(mixer_hw, mixer_hw->csc_enc, mixer_hw->csc_range);
+	xlnx_mix_set_csc_coeff(mixer_hw, mixer_hw->csc_enc, mixer_hw->csc_range, true);
 	xlnx_mix_set_bkg_col(mixer_hw, mixer_hw->bg_color);
 	xlnx_mix_plane_restore(mixer);
 	xlnx_mix_intrpt_enable_done(&mixer->mixer_hw);
@@ -3735,7 +3800,7 @@ static void xlnx_mix_init(struct xlnx_mix_hw *mixer)
 	 * hardware and the plane properties agree before the first commit.
 	 */
 	xlnx_mix_set_csc_coeff(mixer, DRM_COLOR_YCBCR_BT709,
-			       DRM_COLOR_YCBCR_LIMITED_RANGE);
+			       DRM_COLOR_YCBCR_LIMITED_RANGE, true);
 	/* default to blue */
 	xlnx_mix_set_bkg_col(mixer, rgb_bg_clr);
 
