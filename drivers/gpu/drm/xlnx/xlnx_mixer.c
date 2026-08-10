@@ -3672,7 +3672,25 @@ static void xlnx_mix_crtc_mode_set_nofb(struct drm_crtc *crtc)
 static int xlnx_mix_crtc_atomic_check(struct drm_crtc *crtc,
 				      struct drm_atomic_state *state)
 {
-	return drm_atomic_add_affected_planes(state, crtc);
+	struct drm_crtc_state *crtc_state =
+		drm_atomic_get_new_crtc_state(state, crtc);
+
+	/*
+	 * Only pull every plane into the commit when the CRTC itself is being
+	 * reconfigured -- that is what re-programming all the layers after a
+	 * modeset needs.  Doing it UNCONDITIONALLY made every plane-only commit
+	 * a full-CRTC commit: an overlay update re-ran the MASTER plane's
+	 * atomic_update, whose plane_commit submits a fresh frame buffer read
+	 * descriptor.  One extra descriptor per overlay commit on top of the
+	 * display's own 60/s (measured: 80 preps/s on the master channel with a
+	 * 20 Hz overlay) and each of them costs the output one repeated scan --
+	 * the "overlay update steals a video frame" bug, which survived every
+	 * register-level explanation because it never was one.
+	 */
+	if (crtc_state && drm_atomic_crtc_needs_modeset(crtc_state))
+		return drm_atomic_add_affected_planes(state, crtc);
+
+	return 0;
 }
 
 static void
