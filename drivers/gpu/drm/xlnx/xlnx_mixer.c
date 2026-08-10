@@ -3704,8 +3704,22 @@ xlnx_mix_crtc_atomic_begin(struct drm_crtc *crtc,
 
 		/* Consume the flip_done event from atomic helper */
 		crtc->state->event->pipe = drm_crtc_index(crtc);
-		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
-		mixer->event = crtc->state->event;
+		if (drm_crtc_vblank_get(crtc) == 0) {
+			mixer->event = crtc->state->event;
+		} else {
+			/*
+			 * The enabling modeset: commit_planes (and with it
+			 * this hook) runs BEFORE atomic_enable has turned
+			 * vblank on, so the reference cannot be taken and
+			 * there is no interrupt to complete the event from.
+			 * Complete it here instead of storing it -- a stored
+			 * event without its reference makes the handler's
+			 * drm_crtc_vblank_put() underflow the refcount.
+			 */
+			spin_lock_irq(&crtc->dev->event_lock);
+			drm_crtc_send_vblank_event(crtc, crtc->state->event);
+			spin_unlock_irq(&crtc->dev->event_lock);
+		}
 		crtc->state->event = NULL;
 	}
 }
