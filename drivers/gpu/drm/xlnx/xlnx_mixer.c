@@ -283,6 +283,37 @@ static bool connect_drm_bridge;
 module_param(connect_drm_bridge, bool, 0600);
 MODULE_PARM_DESC(connect_drm_bridge, "Use DRM bridge interface");
 
+/*
+ * Changing a memory layer's buffer address costs the master layer one output
+ * scan (measured: see the commit message).  A memory layer takes its address
+ * straight from a register with no shadow, so the change lands wherever in the
+ * frame the commit happened to fall; the master layer does not have the problem
+ * because its frames arrive as frame buffer DMA descriptors, which the DMA
+ * engine latches one per frame.  Turning this on holds the register write back
+ * to the frame-done interrupt, so it happens in the vertical blanking interval
+ * instead.  Off by default: it is here to find out whether the timing is what
+ * costs the scan (driver's problem) or whether any change at all does (the IP's).
+ */
+static bool buf_defer_to_vblank;
+module_param(buf_defer_to_vblank, bool, 0644);
+MODULE_PARM_DESC(buf_defer_to_vblank,
+		 "Program a memory layer's buffer address from the frame-done irq (default: 0)");
+
+/*
+ * Whether the deferral actually happened, because it silently does not when the
+ * frame-done handler is not installed -- and then a run with the parameter set
+ * is indistinguishable from a run without it, which would make "turning it on
+ * changed nothing" mean nothing.  Read them back after a run: parked must be
+ * non-zero for the measurement to say anything about the deferral, and flushed
+ * must track it or the addresses are piling up unwritten.
+ */
+static unsigned int buf_parked;
+module_param(buf_parked, uint, 0444);
+MODULE_PARM_DESC(buf_parked, "Buffer addresses held back for the frame-done irq");
+static unsigned int buf_flushed;
+module_param(buf_flushed, uint, 0444);
+MODULE_PARM_DESC(buf_flushed, "Buffer addresses written from the frame-done irq");
+
 /*********************** Inline Functions/Macros *****************************/
 #define to_mixer_hw(p) (&((p)->mixer->mixer_hw))
 #define to_xlnx_crtc(x)	container_of(x, struct xlnx_crtc, crtc)
@@ -393,6 +424,9 @@ struct xlnx_mix_layer_data {
 		u32     alpha;
 		bool	is_active;
 		u32	scale_fact;
+		/* buf_defer_to_vblank: address waiting for the next frame-done */
+		bool	buf_pending;
+		u64	pend_addr[XVMIX_MAX_PLANES];
 	} layer_regs;
 
 	enum xlnx_mix_layer_id id;
@@ -445,6 +479,7 @@ struct xlnx_mix_hw {
 	u32		    csc_enabled;
 	enum drm_color_encoding csc_enc;
 	enum drm_color_range	csc_range;
+	spinlock_t		buf_lock;	/* layer_regs.buf_pending */
 	u32                 max_layer_width;
 	u32                 max_layer_height;
 	u32                 max_logo_layer_width;
@@ -1652,6 +1687,54 @@ static int xlnx_mix_disp_set_layer_alpha(struct xlnx_mix_plane *plane,
 }
 
 /**
+ * xlnx_mix_write_layer_buff_addr - Put a layer's buffer address into the core
+ * @mixer: Mixer core instance to program
+ * @id: Logical id of the memory layer
+ * @luma_addr: Start address of plane 1
+ * @chroma_addr: Start address of plane 2
+ * @chroma_addr2: Start address of plane 3
+ *
+ * The register write on its own, with no caching and no validation, so it can be
+ * called either from the commit or from the frame-done irq.
+ */
+static void xlnx_mix_write_layer_buff_addr(struct xlnx_mix_hw *mixer,
+					   enum xlnx_mix_layer_id id,
+					   dma_addr_t luma_addr,
+					   dma_addr_t chroma_addr,
+					   dma_addr_t chroma_addr2)
+{
+	struct xlnx_mix_layer_data *layer_data;
+	u32 offset = (id - 1) * XVMIX_REG_OFFSET;
+	u32 reg[XVMIX_MAX_PLANES];
+	bool plane_3;
+
+	layer_data = xlnx_mix_get_layer_data(mixer, id);
+	if (!layer_data)
+		return;
+	plane_3 = mixer->three_planes_prop && layer_data->hw_config.plane_3;
+
+	memset(reg, 0, sizeof(reg));
+	reg[0] = XVMIX_LAYER1_BUF1_V_DATA + offset;
+	reg[1] = XVMIX_LAYER1_BUF2_V_DATA + offset;
+	/* set only in case of 3 plane YUV444 8, 10 and 12 video formats */
+	if (plane_3)
+		reg[2] = XVMIX_LAYER1_BUF3_V_DATA + offset;
+
+	if (mixer->dma_addr_size == 64 && sizeof(dma_addr_t) == 8) {
+		reg_writeq(mixer->base, reg[0], luma_addr);
+		reg_writeq(mixer->base, reg[1], chroma_addr);
+		if (plane_3)
+			reg_writeq(mixer->base, reg[2], chroma_addr2);
+		/* TODO: Test 64 bit address configuration */
+	} else {
+		reg_writel(mixer->base, reg[0], (u32)luma_addr);
+		reg_writel(mixer->base, reg[1], (u32)chroma_addr);
+		if (plane_3)
+			reg_writel(mixer->base, reg[2], (u32)chroma_addr2);
+	}
+}
+
+/**
  * xlnx_mix_set_layer_buff_addr - Set buff addr for layer
  * @mixer: Instance of mixer controlling layer to modify
  * @id: Logical id of video overlay to adjust alpha setting
@@ -1670,10 +1753,7 @@ static int xlnx_mix_set_layer_buff_addr(struct xlnx_mix_hw *mixer,
 					dma_addr_t chroma_addr2)
 {
 	struct xlnx_mix_layer_data *layer_data;
-	u32 align, offset;
-	u32 reg[XVMIX_MAX_PLANES];
-
-	memset(reg, 0, sizeof(reg));
+	u32 align;
 
 	layer_data = xlnx_mix_get_layer_data(mixer, id);
 	if (!layer_data)
@@ -1684,31 +1764,66 @@ static int xlnx_mix_set_layer_buff_addr(struct xlnx_mix_hw *mixer,
 	if ((luma_addr % align) || (chroma_addr % align) || (chroma_addr2 % align))
 		return -EINVAL;
 
-	offset = (id - 1) * XVMIX_REG_OFFSET;
-	reg[0] = XVMIX_LAYER1_BUF1_V_DATA + offset;
-	reg[1] = XVMIX_LAYER1_BUF2_V_DATA + offset;
-	/* set only in case of 3 plane YUV444 8, 10 and 12 video formats */
-	if (mixer->three_planes_prop && layer_data->hw_config.plane_3)
-		reg[2] = XVMIX_LAYER1_BUF3_V_DATA + offset;
-
-	if (mixer->dma_addr_size == 64 && sizeof(dma_addr_t) == 8) {
-		reg_writeq(mixer->base, reg[0], luma_addr);
-		reg_writeq(mixer->base, reg[1], chroma_addr);
-		if (mixer->three_planes_prop && layer_data->hw_config.plane_3)
-			reg_writeq(mixer->base, reg[2], chroma_addr2);
-		/* TODO: Test 64 bit address configuration */
-	} else {
-		reg_writel(mixer->base, reg[0], (u32)luma_addr);
-		reg_writel(mixer->base, reg[1], (u32)chroma_addr);
-		if (mixer->three_planes_prop && layer_data->hw_config.plane_3)
-			reg_writel(mixer->base, reg[2], (u32)chroma_addr2);
-	}
 	layer_data->layer_regs.buff_addr1 = luma_addr;
 	layer_data->layer_regs.buff_addr2 = chroma_addr;
 	if (mixer->three_planes_prop && layer_data->hw_config.plane_3)
 		layer_data->layer_regs.buff_addr3 = chroma_addr2;
 
+	/*
+	 * Hand the write to the frame-done irq so it lands in the vertical
+	 * blanking interval rather than under the running core.  Only when there
+	 * IS such an irq to hand it to -- the handler is only installed while
+	 * vblank is enabled, and an address parked forever would freeze the
+	 * layer on its old buffer.
+	 */
+	if (buf_defer_to_vblank && mixer->intrpt_handler_fn) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&mixer->buf_lock, flags);
+		layer_data->layer_regs.pend_addr[0] = luma_addr;
+		layer_data->layer_regs.pend_addr[1] = chroma_addr;
+		layer_data->layer_regs.pend_addr[2] = chroma_addr2;
+		layer_data->layer_regs.buf_pending = true;
+		buf_parked++;
+		spin_unlock_irqrestore(&mixer->buf_lock, flags);
+		return 0;
+	}
+
+	xlnx_mix_write_layer_buff_addr(mixer, id, luma_addr, chroma_addr,
+				       chroma_addr2);
 	return 0;
+}
+
+/**
+ * xlnx_mix_flush_layer_buff_addr - Apply addresses parked for the frame boundary
+ * @mixer: Mixer core instance to program
+ *
+ * CONTEXT: the frame-done interrupt, i.e. the start of vertical blanking.
+ */
+static void xlnx_mix_flush_layer_buff_addr(struct xlnx_mix_hw *mixer)
+{
+	unsigned long flags;
+	u32 i;
+
+	spin_lock_irqsave(&mixer->buf_lock, flags);
+	for (i = 0; i < mixer->layer_cnt; i++) {
+		struct xlnx_mix_layer_data *l = &mixer->layer_data[i];
+
+		if (!l->layer_regs.buf_pending)
+			continue;
+		l->layer_regs.buf_pending = false;
+		buf_flushed++;
+		/*
+		 * layer_data[] is compact, so walk it by index and write by the
+		 * entry's logical id: that is what xlnx_mix_set_layer_buff_addr()
+		 * parked the address under, and what the register offset derives from.
+		 */
+		xlnx_mix_write_layer_buff_addr(mixer, l->id,
+					       l->layer_regs.pend_addr[0],
+					       l->layer_regs.pend_addr[1],
+					       l->layer_regs.pend_addr[2]);
+	}
+	spin_unlock_irqrestore(&mixer->buf_lock, flags);
 }
 
 /**
@@ -3300,6 +3415,12 @@ static void xlnx_mix_crtc_vblank_handler(void *data)
 	struct drm_pending_vblank_event *event;
 	unsigned long flags;
 
+	/*
+	 * First thing in the blanking interval, before anything else here can
+	 * delay it: this is the whole point of parking the address.
+	 */
+	xlnx_mix_flush_layer_buff_addr(&mixer->mixer_hw);
+
 	drm_crtc_handle_vblank(base_crtc);
 	/* Finish page flip */
 	spin_lock_irqsave(&drm->event_lock, flags);
@@ -3629,6 +3750,9 @@ static int xlnx_mix_bind(struct device *dev, struct device *master,
 	struct xlnx_mix *mixer = dev_get_drvdata(dev);
 	struct drm_device *drm = data;
 	u32 ret;
+
+	/* before the planes exist, so nothing can take it first */
+	spin_lock_init(&mixer->mixer_hw.buf_lock);
 
 	ret = xlnx_mix_dt_dp_bridge(dev, mixer);
 	if (ret == -EPROBE_DEFER)
