@@ -307,6 +307,21 @@ MODULE_PARM_DESC(buf_defer_to_vblank,
  * non-zero for the measurement to say anything about the deferral, and flushed
  * must track it or the addresses are piling up unwritten.
  */
+/*
+ * How long to let a streaming layer's source run before the layer is enabled.
+ *
+ * PG243: "Enable layers only when they start to receive video input on that
+ * layer."  The driver can issue the frame buffer read descriptor but has no way
+ * to observe the first beat arriving at the mixer, so it waits instead.  Applied
+ * only on the transition from disabled to enabled, and only to a non-master
+ * streaming layer, so it costs nothing on the master's 60 Hz commit path.
+ * 0 disables the wait.
+ */
+static unsigned int stream_enable_delay_ms = 10;
+module_param(stream_enable_delay_ms, uint, 0644);
+MODULE_PARM_DESC(stream_enable_delay_ms,
+		 "ms to let a stream layer's source run before enabling it (default: 10)");
+
 static unsigned int buf_parked;
 module_param(buf_parked, uint, 0444);
 MODULE_PARM_DESC(buf_parked, "Buffer addresses held back for the frame-done irq");
@@ -2512,6 +2527,24 @@ static void xlnx_mix_plane_atomic_update(struct drm_plane *plane,
 
 	/* apply the new fb addr */
 	xlnx_mix_plane_commit(plane);
+
+	/*
+	 * The descriptor is out; give the source time to actually be delivering
+	 * before the layer is switched on, because a streaming layer switched on
+	 * ahead of its data stalls the whole core -- not just that layer -- and
+	 * PG243 says only a hard reset clears it.  Once the layer is on this is
+	 * skipped, so the master's per-frame commits never pay for it.
+	 */
+	if (stream_enable_delay_ms && mix_plane->mixer_layer &&
+	    mix_plane->mixer_layer->hw_config.is_streaming &&
+	    mix_plane->mixer_layer->id != XVMIX_LAYER_MASTER) {
+		struct xlnx_mix_hw *hw = &mix_plane->mixer->mixer_hw;
+
+		if (!(reg_readl(hw->base, XVMIX_LAYERENABLE_DATA) &
+		      BIT(mix_plane->mixer_layer->id)))
+			msleep(stream_enable_delay_ms);
+	}
+
 	/* make sure a plane is on */
 	xlnx_mix_plane_dpms(plane, DRM_MODE_DPMS_ON);
 }
