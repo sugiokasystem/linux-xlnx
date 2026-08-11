@@ -1516,7 +1516,26 @@ static int xlnx_mix_set_layer_dimensions(struct xlnx_mix_plane *plane,
 						crtc_y, width, height, stride);
 		if (ret)
 			return ret;
-		xlnx_mix_disp_layer_enable(plane);
+		/*
+		 * A STREAMING layer must not be enabled before its source is
+		 * delivering.  PG243: "If a streaming layer is used and enabled,
+		 * the mixer tries to read from this streaming interface.  If no
+		 * data is present, the mixer stalls until data is present.
+		 * Enable layers only when they start to receive video input on
+		 * that layer.  If the IP stalls and freezes, apply a hard reset
+		 * to the core (as the core is still in stalled state regardless
+		 * if you try to disable the layer)."  The mixer has no input
+		 * buffering, so this is one shared core stalling, not one layer
+		 * going dark: the master's picture stops with it, and nothing
+		 * short of a reset brings it back -- which is exactly what an
+		 * overlay on a stream layer did on ds-007 (2026-08-11).
+		 *
+		 * The caller enables it after xlnx_mix_plane_commit() has issued
+		 * the descriptor, via xlnx_mix_plane_dpms(DPMS_ON).  A memory
+		 * layer has no such ordering requirement, so leave it alone.
+		 */
+		if (!plane->mixer_layer->hw_config.is_streaming)
+			xlnx_mix_disp_layer_enable(plane);
 	}
 	return ret;
 }
