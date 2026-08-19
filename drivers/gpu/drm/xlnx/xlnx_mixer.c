@@ -2361,10 +2361,20 @@ static int xlnx_mix_set_plane(struct xlnx_mix_plane *plane,
 		if (!plane->mixer_layer->hw_config.is_streaming)
 			xlnx_mix_mark_layer_inactive(plane);
 		if (mixer->drm_primary_layer == mixer->hw_master_layer) {
-			xlnx_mix_layer_disable(mixer_hw, layer_id);
-			ret = xlnx_mix_set_active_area(mixer_hw, src_w, src_h);
-			if (ret)
-				return ret;
+			/*
+			 * Compare against the registers, not the cached
+			 * layer_regs: a reset gpio clears the hardware while
+			 * the cache keeps the old values, and this read-back
+			 * makes the next flip reprogram it either way.
+			 */
+			if (reg_readl(mixer_hw->base, XVMIX_WIDTH_DATA) != src_w ||
+			    reg_readl(mixer_hw->base, XVMIX_HEIGHT_DATA) != src_h) {
+				xlnx_mix_layer_disable(mixer_hw, layer_id);
+				ret = xlnx_mix_set_active_area(mixer_hw,
+							       src_w, src_h);
+				if (ret)
+					return ret;
+			}
 			xlnx_mix_layer_enable(mixer_hw, layer_id);
 
 		} else if (src_w != active_area_width ||
