@@ -163,6 +163,7 @@ struct xilinx_frmbuf_desc_hw {
  * @hw: Hardware descriptor
  * @node: Node in the channel descriptors list
  * @fid: Field ID of buffer
+ * @fid_valid: @fid was set by the client (i.e. this is an interlaced field)
  * @earlycb: Whether the callback should be called when in staged state
  */
 struct xilinx_frmbuf_tx_descriptor {
@@ -170,6 +171,7 @@ struct xilinx_frmbuf_tx_descriptor {
 	struct xilinx_frmbuf_desc_hw hw;
 	struct list_head node;
 	u32 fid;
+	u32 fid_valid;
 	u32 earlycb;
 };
 
@@ -195,6 +197,14 @@ struct xilinx_frmbuf_tx_descriptor {
  * @fid_err_flag: Field id error detection flag
  * @fid_out_val: Field id out val
  * @fid_mode: Select fid mode
+ * @fid_active: The programmed stream carries client-set FIDs (interlaced)
+ * @fid_err_last: FID error counter value at the previous frame-done irq
+ * @fid_err_streak: Consecutive frame-done irqs that saw the counter advance
+ * @fid_realign: Request to skip one frame to flip the output field phase
+ * @fid_skipping: Realignment in progress: program nothing until frame-done
+ * @fid_skip_until: Hard deadline (jiffies) for @fid_skipping, see start_transfer
+ * @fid_cooldown: Frame-done irqs to wait before judging the phase again
+ * @fid_tries: Realignments attempted without a clean window in between
  */
 struct xilinx_frmbuf_chan {
 	struct xilinx_frmbuf_device *xdev;
@@ -219,6 +229,14 @@ struct xilinx_frmbuf_chan {
 	u8 fid_err_flag;
 	u8 fid_out_val;
 	enum fid_modes fid_mode;
+	u8 fid_active;
+	u32 fid_err_last;
+	u8 fid_err_streak;
+	u8 fid_realign;
+	u8 fid_skipping;
+	unsigned long fid_skip_until;
+	u16 fid_cooldown;
+	u8 fid_tries;
 };
 
 /**
@@ -1319,6 +1337,7 @@ int xilinx_xdma_set_fid(struct dma_chan *chan,
 		return -EINVAL;
 
 	desc->fid = fid;
+	desc->fid_valid = 1;
 	return 0;
 }
 EXPORT_SYMBOL(xilinx_xdma_set_fid);
@@ -1586,6 +1605,23 @@ static void xilinx_frmbuf_halt(struct xilinx_frmbuf_chan *chan)
 	frmbuf_clr(chan, XILINX_FRMBUF_CTRL_OFFSET,
 		   XILINX_FRMBUF_CTRL_AP_START | chan->mode);
 	chan->idle = true;
+	/*
+	 * The core stops producing frame-done irqs here, so every piece of
+	 * field-phase servo state armed against a RUNNING core is now stale.
+	 * In particular a pending fid_realign consumed by the FIRST descriptor
+	 * of the next session would skip the very frame that starts the core,
+	 * and with no frame-done to clear it nothing would ever be programmed
+	 * again (measured: a p60 -> 1080i input switch wedged the whole TX
+	 * path this way).  Disarm everything; the next session re-arms from
+	 * its own frame-done irqs.
+	 */
+	chan->fid_mode = FID_MODE_0;
+	chan->fid_active = 0;
+	chan->fid_err_streak = 0;
+	chan->fid_realign = 0;
+	chan->fid_skipping = 0;
+	chan->fid_cooldown = 0;
+	chan->fid_tries = 0;
 }
 
 /**
@@ -1648,6 +1684,34 @@ static void xilinx_frmbuf_start_transfer(struct xilinx_frmbuf_chan *chan)
 				struct xilinx_frmbuf_tx_descriptor,
 				node);
 
+	/*
+	 * Field-phase realignment (see the frame-done irq handler): program
+	 * nothing until the next frame boundary.  The auto-restart core then
+	 * repeats the frame it is scanning, the output slips one field against
+	 * the incoming stream, and the field phase inverts -- the requested
+	 * correction.  fid_skipping makes the hold stick for the WHOLE frame
+	 * (a single early return would be undone by the next issue_pending
+	 * re-programming the registers within the same frame period); it is
+	 * cleared by the frame-done irq.  The jiffies deadline is the backstop
+	 * for the case where that irq never comes -- e.g. the core was stopped
+	 * under the hold -- so the hold can never wedge a session: after two
+	 * frame times it simply expires and the descriptor goes out.
+	 */
+	if (chan->fid_skipping) {
+		if (time_before(jiffies, chan->fid_skip_until))
+			return;
+		chan->fid_skipping = 0;
+	}
+	if (chan->fid_realign && desc->fid_valid && chan->hw_fid &&
+	    chan->direction == DMA_MEM_TO_DEV &&
+	    chan->fid_mode != FID_MODE_0) {
+		chan->fid_realign = 0;
+		chan->fid_skipping = 1;
+		chan->fid_skip_until = jiffies + msecs_to_jiffies(35);
+		dev_dbg(xdev->dev, "fid phase: skipping one frame to realign\n");
+		return;
+	}
+
 	if (desc->earlycb == EARLY_CALLBACK_START_DESC) {
 		dma_async_tx_callback callback;
 		void *callback_param;
@@ -1685,6 +1749,7 @@ static void xilinx_frmbuf_start_transfer(struct xilinx_frmbuf_chan *chan)
 	/* If it is framebuffer read IP set the FID */
 	if (chan->direction == DMA_MEM_TO_DEV && chan->hw_fid)
 		frmbuf_write(chan, XILINX_FRMBUF_FID_OFFSET, desc->fid);
+	chan->fid_active = desc->fid_valid;
 
 	dev_dbg(xdev->dev, "fbid: %u, vsize: %u, stride: %u, hsize: %u\n",
 		chan->vid_fmt->id, desc->hw.vsize, desc->hw.stride, desc->hw.hsize);
@@ -1742,6 +1807,14 @@ static void xilinx_frmbuf_chan_reset(struct xilinx_frmbuf_chan *chan)
 	frmbuf_write(chan, XILINX_FRMBUF_GIE_OFFSET, XILINX_FRMBUF_GIE_EN);
 	chan->fid_err_flag = 0;
 	chan->fid_out_val = 0;
+	chan->fid_mode = FID_MODE_0;
+	chan->fid_active = 0;
+	chan->fid_err_last = 0;
+	chan->fid_err_streak = 0;
+	chan->fid_realign = 0;
+	chan->fid_skipping = 0;
+	chan->fid_cooldown = 0;
+	chan->fid_tries = 0;
 }
 
 /**
@@ -1787,6 +1860,7 @@ static irqreturn_t xilinx_frmbuf_irq_handler(int irq, void *data)
 	if (status & XILINX_FRMBUF_ISR_AP_DONE_IRQ) {
 		spin_lock(&chan->lock);
 		chan->idle = true;
+		chan->fid_skipping = 0;	/* the held-back frame goes out now */
 		if (chan->active_desc) {
 			xilinx_frmbuf_complete_descriptor(chan);
 			chan->active_desc = NULL;
@@ -1814,6 +1888,66 @@ static irqreturn_t xilinx_frmbuf_irq_handler(int irq, void *data)
 							XILINX_FRMBUF_FID_OUT_MASK;
 			dev_dbg(chan->xdev->dev, "fid err cnt = 0x%x\n",
 				frmbuf_read(chan, XILINX_FRMBUF_FID_ERR_OFFSET));
+
+			/*
+			 * Field-phase servo.  Which hardware field a frame is
+			 * scanned in is pure latch timing: a session can start
+			 * with every frame in the opposite field (the picture
+			 * sits one frame line off, motion pairs the wrong
+			 * fields) and any odd-count hiccup upstream flips a
+			 * good session for the rest of its life.  The core
+			 * counts exactly this state: the FID error counter
+			 * advances once per out-of-phase frame.  (FID_OUT is
+			 * NOT usable as a phase reference -- it tracks the
+			 * programmed sequence -- so close the loop on the
+			 * counter instead.)
+			 *
+			 * Errors on four consecutive frames is a phase
+			 * inversion, not a transient: ask start_transfer to
+			 * skip one frame, which slips the stream one field
+			 * and inverts the phase, then hold judgement while
+			 * the correction lands.  Only while the programmed
+			 * stream actually carries FIDs (fid_active): a
+			 * progressive stream must not arm a request that the
+			 * first field of a LATER interlaced session would
+			 * consume.  A still-pending request does not burn a
+			 * try.  If three consumed corrections do not produce
+			 * a clean window, back off for ~10 s and try again
+			 * rather than degrading the output rate -- start-up
+			 * turbulence must not disable the servo for the rest
+			 * of the session.
+			 */
+			if (chan->fid_active) {
+				u32 err_cnt = frmbuf_read(chan,
+						XILINX_FRMBUF_FID_ERR_OFFSET);
+				u32 delta = err_cnt - chan->fid_err_last;
+
+				chan->fid_err_last = err_cnt;
+				if (chan->fid_cooldown) {
+					chan->fid_cooldown--;
+					chan->fid_err_streak = 0;
+				} else if (delta) {
+					if (++chan->fid_err_streak >= 4) {
+						chan->fid_err_streak = 0;
+						if (chan->fid_realign) {
+							/* not consumed yet */
+						} else if (chan->fid_tries < 3) {
+							chan->fid_realign = 1;
+							chan->fid_cooldown = 8;
+							chan->fid_tries++;
+						} else {
+							chan->fid_cooldown = 600;
+							chan->fid_tries = 0;
+							dev_warn_ratelimited(chan->xdev->dev,
+									     "fid phase: realignment not converging, backing off\n");
+						}
+					}
+				} else {
+					chan->fid_err_streak = 0;
+					if (!chan->fid_realign)
+						chan->fid_tries = 0;
+				}
+			}
 		}
 
 		xilinx_frmbuf_start_transfer(chan);
