@@ -2008,7 +2008,7 @@ static int xsdirxss_get_frame_interval(struct v4l2_subdev *sd,
 	struct xsdirxss_core *core = &xsdirxss->core;
 
 	if (!xsdirxss->vidlocked) {
-		dev_err(core->dev, "Video not locked!\n");
+		dev_dbg(core->dev, "Video not locked!\n");
 		return -EINVAL;
 	}
 
@@ -2129,7 +2129,7 @@ static int xsdirxss_get_format(struct v4l2_subdev *sd,
 	struct v4l2_mbus_framefmt *format;
 
 	if (!xsdirxss->vidlocked) {
-		dev_err(core->dev, "Video not locked!\n");
+		dev_dbg(core->dev, "Video not locked!\n");
 		return -EINVAL;
 	}
 
