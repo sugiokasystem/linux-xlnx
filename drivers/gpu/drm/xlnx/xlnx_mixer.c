@@ -3461,6 +3461,7 @@ static void xlnx_mix_crtc_dpms(struct drm_crtc *base_crtc, int dpms)
 	struct xlnx_crtc *crtc = to_xlnx_crtc(base_crtc);
 	struct xlnx_mix *mixer = to_xlnx_mixer(crtc);
 	int ret;
+	u32 vactive;
 	struct videomode vm;
 	struct drm_display_mode *mode = &base_crtc->mode;
 	struct drm_display_mode *adjusted_mode =
@@ -3482,9 +3483,20 @@ static void xlnx_mix_crtc_dpms(struct drm_crtc *base_crtc, int dpms)
 		}
 		mixer->pixel_clock_enabled = true;
 
+		/*
+		 * In an interlaced mode the mixer scans one FIELD per frame-done:
+		 * the master layer is fed field-height buffers and the SDI TX
+		 * counts the lines of a field.  The plane path programs that
+		 * height when the first field buffer arrives, but a CRTC enabled
+		 * with no framebuffer kept the frame height from here, and the
+		 * SDI TX was handed 1080-line "fields" it could not frame -- no
+		 * vsync, the mixer free-running at 34 scans/s for 1080i59.94.
+		 */
+		vactive = adjusted_mode->vdisplay;
+		if (adjusted_mode->flags & DRM_MODE_FLAG_INTERLACE)
+			vactive /= 2;
 		ret = xlnx_mix_set_active_area(&mixer->mixer_hw,
-					       adjusted_mode->hdisplay,
-					       adjusted_mode->vdisplay);
+					       adjusted_mode->hdisplay, vactive);
 		if (ret < 0)
 			DRM_ERROR("failed to set output dimensions\n");
 
