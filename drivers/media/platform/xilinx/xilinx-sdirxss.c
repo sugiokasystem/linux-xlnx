@@ -2254,6 +2254,23 @@ static int xsdirxss_enum_dv_timings(struct v4l2_subdev *sd,
 }
 
 /**
+ * xsdirxss_detector_locked - Is the SDI Rx locked onto an input right now?
+ * @core: pointer to SDI Rx core structure
+ *
+ * Reads the mode and transport detectors themselves rather than the state the
+ * lock / unlock interrupts last left behind.
+ *
+ * Return: true when both the mode and the transport stream are locked.
+ */
+static bool xsdirxss_detector_locked(struct xsdirxss_core *core)
+{
+	return (xsdirxss_read(core, XSDIRX_MODE_DET_STAT_REG) &
+		XSDIRX_MODE_DET_STAT_MODE_LOCK_MASK) &&
+	       (xsdirxss_read(core, XSDIRX_TS_DET_STAT_REG) &
+		XSDIRX_TS_DET_STAT_LOCKED_MASK);
+}
+
+/**
  * xsdirxss_query_dv_timings: Query for the current DV timings
  * @sd: pointer to v4l2 subdev structure
  * @pad: media pad
@@ -2269,6 +2286,17 @@ static int xsdirxss_query_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
 	unsigned int i;
 
 	if (!state->vidlocked)
+		return -ENOLCK;
+
+	/*
+	 * vidlocked is only what the last lock / unlock interrupt left behind,
+	 * and an unlock can go missing: seen with the cable pulled, both
+	 * detectors unlocked, nothing pending in the ISR and this still
+	 * answering with the old timings.  This ioctl is how userspace asks
+	 * whether there is an input at all, so let the detectors have the
+	 * last word.
+	 */
+	if (!xsdirxss_detector_locked(&state->core))
 		return -ENOLCK;
 
 	for (i = 0; i < ARRAY_SIZE(xsdirxss_dv_timings); i++) {
