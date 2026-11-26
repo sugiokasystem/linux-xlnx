@@ -33,10 +33,15 @@ static void mmc_pwrseq_emmc_reset(struct mmc_host *host)
 {
 	struct mmc_pwrseq_emmc *pwrseq =  to_pwrseq_emmc(host->pwrseq);
 
+	/*
+	 * HT-PA20 Rev.E: reset_gpio is EMIO[55] (gpio0 109), which powers the
+	 * eMMC down while it is 1. Hold it long enough for the supply to drop
+	 * and give the card time to power up again.
+	 */
 	gpiod_set_value_cansleep(pwrseq->reset_gpio, 1);
-	udelay(1);
+	usleep_range(2000, 3000);
 	gpiod_set_value_cansleep(pwrseq->reset_gpio, 0);
-	udelay(200);
+	msleep(10);
 }
 
 static int mmc_pwrseq_emmc_reset_nb(struct notifier_block *this,
@@ -44,10 +49,11 @@ static int mmc_pwrseq_emmc_reset_nb(struct notifier_block *this,
 {
 	struct mmc_pwrseq_emmc *pwrseq = container_of(this,
 					struct mmc_pwrseq_emmc, reset_nb);
+	/* Restart handlers run in atomic context: busy-wait, do not sleep. */
 	gpiod_set_value(pwrseq->reset_gpio, 1);
-	udelay(1);
+	mdelay(3);
 	gpiod_set_value(pwrseq->reset_gpio, 0);
-	udelay(200);
+	mdelay(10);
 
 	return NOTIFY_DONE;
 }
