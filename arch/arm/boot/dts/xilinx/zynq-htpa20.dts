@@ -31,8 +31,10 @@
 		/*
 		 * Pin the sysfs GPIO base to 906 (the value kernel 6.1 assigned
 		 * dynamically). Userspace uses global GPIO numbers (906 + line).
+		 * Likewise pin TCA6416 (relay/extled) to 890, its 6.1 base.
 		 */
 		gpio906 = &gpio0;
+		gpio890 = &tca6416;
 		/* Fix mmcblk numbering: sdhci-of-arasan probes asynchronously. */
 		mmc0 = &sdhci0;
 		mmc1 = &sdhci1;

@@ -20,6 +20,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -1200,8 +1201,14 @@ static int pca953x_probe(struct i2c_client *client)
 		chip->gpio_start = pdata->gpio_base;
 	} else {
 		struct gpio_desc *reset_gpio;
+		int alias_id;
 
-		chip->gpio_start = -1;
+		/*
+		 * HT-PA20 local change: take the GPIO base from the DT alias
+		 * "gpioN" (same scheme as gpio-zynq.c), else allocate dynamically.
+		 */
+		alias_id = of_alias_get_id(dev->of_node, "gpio");
+		chip->gpio_start = alias_id >= 0 ? alias_id : -1;
 		irq_base = 0;
 
 		/*
