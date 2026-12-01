@@ -1,7 +1,8 @@
 # CLAUDE.md - Linux Kernel for HelloTechno HT-PA20
 
 HT-PA20 (Xilinx Zynq-7000, dual Cortex-A9, ARM 32-bit) 向けのカーネル。
-Xilinx linux-xlnx の `xlnx_rebase_v6.18_LTS` (6.18.40) を起点に、HT-PA20 用の変更を載せたもの。
+Xilinx linux-xlnx の `xlnx_rebase_v6.18_LTS` (6.18.40) を起点に、HT-PA20 用の変更を載せ、
+kernel.org stable の v6.18.66 を merge したもの。
 
 - branch: `local-v6.18_LTS-htpa20` (origin: `sugiokasystem/linux-xlnx`, upstream: `xilinx` remote)
 - 前世代: `local-v6.1_LTS-htpa20` (ローカル変更は 6.1 tag `xlnx_rebase_v6.1_LTS_2023.2` より後の部分)
@@ -21,10 +22,24 @@ make modules_install            # -> ../rootfs/lib/modules
 - device tree: `arch/arm/boot/dts/xilinx/zynq-htpa20.dts` → `arch/arm/boot/dts/xilinx/zynq-htpa20.dtb`
   (6.1 では `arch/arm/boot/dts/` 直下だった)
 
+## stable (CVE 修正) の取り込み
+
+Xilinx のブランチは stable を merge で取り込んでいる (rebase ではない) ので、同じく `git merge v6.18.N` で上げる
+(tag は `git fetch --no-tags https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git refs/tags/v6.18.N:refs/tags/v6.18.N`)。
+conflict は Xilinx が手を入れたドライバに出る。conflict していない部分も自動 merge で壊れることがある
+(v6.18.66 では `xlnx_formatter_pcm.c` の IRQ ハンドラの引数、`spi-zynq-qspi.c` の括弧) ので、conflict した
+ファイルは merge 後の差分を Xilinx 版と見比べる。
+
+- `drivers/usb/dwc3` は Xilinx の v6.18.40 のまま (v6.18.41〜66 の stable の変更は入れていない。forceRM の変更が
+  Xilinx の hibernation 対応と噛み合わない。HT-PA20 ではビルドされない)。次の merge でも同じ判断が要る
+- `spi-zynq-qspi.c` / `spi-cadence.c` も Xilinx 版のまま (stable の 4 バイトアドレス対応、16/32 bit 対応は入れていない)
+
 ## HT-PA20 固有の変更 (Xilinx tree との差分)
 
 - DTS 一式、`arch/arm/boot/dts/xilinx/Makefile` への登録。aliases に `gpio906 = &gpio0` (sysfs GPIO base を
   6.1 と同じ 906 に固定。ユーザ空間が 906 + line 番号を使うため) と `mmc0`/`mmc1` (mmcblk 番号の固定) を入れてある
+- `drivers/gpio/gpio-pca953x.c`: GPIO base を DT alias `gpioN` から取る (gpio-zynq.c と同じ方式)。DTS の
+  `gpio890 = &tca6416` で TCA6416 (relay / extled) を 6.1 と同じ 890 に固定 (無いと 512 になる)
 - `drivers/mmc/core/pwrseq_emmc.c`: Rev.E の eMMC 電源制御 (gpio0 109 = EMIO[55]、1 で eMMC の電源断。
   `mmc-pwrseq-emmc`) 用にパルス幅と待ち時間を延長。restart handler 側は atomic context なので `mdelay` を使う
 - `drivers/scsi/scsi_error.c`: デバイスが offline になったら panic (再起動で復旧させる方針)
@@ -45,7 +60,7 @@ arasan の GPIO hw_reset) は 6.18 には移植していない。経緯と未解
 - `CGROUP_NET_CLASSID` は 6.18 で xt_cgroup が select しなくなったので明示している
 - MMC デバッグ用の `FAULT_INJECTION` / `FAIL_MMC_REQUEST` は外した
 - `SECCOMP` は 6.1 では off だったが有効にした (既定値 y なので defconfig には現れない)。off だと chrony (`-F 1`) が起動に失敗する
-- kernel version は `6.18.40-htpa20-YYYYMMDD` の形にする (git hash / `-dirty` / `+` を付けない)。6.1 の `.scmversion` は
+- kernel version は `6.18.66-htpa20-YYYYMMDD` の形にする (git hash / `-dirty` / `+` を付けない)。6.1 の `.scmversion` は
   6.18 では効かないので、`CONFIG_LOCALVERSION_AUTO` を無効にし、トップの `Makefile` で `export LOCALVERSION =` (空) を定義している
 
 ## 作業ルール
