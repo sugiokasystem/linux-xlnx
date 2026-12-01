@@ -1055,6 +1055,7 @@ enum axienet_xxv_core_variant {
  * @assigned_rx_port: Ports assigned to GRO Queue.
  * @gt_reset_done: GT Reset Status
  * @use_gt_gpio: flag to check GT gpio enabled
+ * @rx_submit_lock: Protects RX ring resubmission vs teardown in dmaengine path.
  */
 struct axienet_local {
 	struct net_device *ndev;
@@ -1181,6 +1182,7 @@ struct axienet_local {
 	u16 assigned_rx_port[XAE_MAX_QUEUES];
 	bool gt_reset_done;
 	bool use_gt_gpio;
+	spinlock_t rx_submit_lock;
 };
 
 /**
