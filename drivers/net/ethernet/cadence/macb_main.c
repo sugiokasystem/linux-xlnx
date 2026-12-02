@@ -863,6 +863,7 @@ static void macb_mac_link_up(struct phylink_config *config,
 	struct macb *bp = netdev_priv(ndev);
 	struct macb_queue *queue;
 	u32 ctrl, rx_watermark;
+	bool tx_pending = false;
 	unsigned long flags;
 	unsigned int q;
 
@@ -929,6 +930,27 @@ static void macb_mac_link_up(struct phylink_config *config,
 		ctrl |= MACB_BIT(PTPUNI);
 
 	macb_writel(bp, NCR, ctrl | MACB_BIT(RE) | MACB_BIT(TE));
+
+	/*
+	 * Frames that were still in a TX ring when the link went down have been
+	 * moved to the start of the ring, but nothing tells the MAC to send
+	 * them: TSTART is only written by macb_start_xmit().  A queue that byte
+	 * queue limits had stopped gets no further xmit until those frames
+	 * complete, so with every queue stopped the interface stays silent
+	 * until the TX watchdog fires.  Start them here.
+	 */
+	for (q = 0, queue = bp->queues; q < bp->num_queues; ++q, ++queue) {
+		spin_lock_irqsave(&queue->tx_ptr_lock, flags);
+		if (queue->tx_head != queue->tx_tail)
+			tx_pending = true;
+		spin_unlock_irqrestore(&queue->tx_ptr_lock, flags);
+	}
+
+	if (tx_pending) {
+		spin_lock_irqsave(&bp->lock, flags);
+		macb_writel(bp, NCR, macb_readl(bp, NCR) | MACB_BIT(TSTART));
+		spin_unlock_irqrestore(&bp->lock, flags);
+	}
 
 	netif_tx_wake_all_queues(ndev);
 }
