@@ -47,6 +47,9 @@ conflict は Xilinx が手を入れたドライバに出る。conflict してい
 - `sound/soc/xilinx/xlnx_formatter_pcm.c`: open 時のログを `dev_dbg` に
 - `drivers/gpu/drm/xlnx/Kconfig`: `DRM_XLNX_PL_DISP` に `DRM_BRIDGE_CONNECTOR` の select を追加 (無いとリンクエラー)
 - watchdog: DTS で `timeout-sec = <120>` と `reset-on-timeout`。defconfig で softlockup / hung task の panic を有効化
+- `drivers/net/ethernet/cadence/macb_main.c`: リンク復帰時、送信リングに未送信フレームが残っていれば TSTART を書く。
+  無いと、キューが BQL で止まった状態でリンクが切れた場合に、復帰後 TX watchdog (5 秒) が蹴るまで送信が止まる
+  (Zynq-7000 の GEM は送信キューが 1 本なので、満杯なら毎回当たる。100Mbps 飽和で 4 回中 4 回、5〜6 秒)
 
 6.1 にあった MMC のデバッグ用変更 (recovery 時の panic、エラー注入、`generic_cmd6_time` の無効化、
 arasan の GPIO hw_reset) は 6.18 には移植していない。経緯と未解決の問題は `memo.txt` を参照。
