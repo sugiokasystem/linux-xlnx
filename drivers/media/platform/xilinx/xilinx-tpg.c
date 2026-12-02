@@ -219,7 +219,7 @@ static void __xtpg_update_pattern_control(struct xtpg_device *xtpg,
 	 * If the TPG has no sink pad or no input connected to its sink pad
 	 * passthrough mode can't be enabled.
 	 */
-	if (xtpg->npads == 1 || !xtpg->has_input)
+	if (xtpg->npads == 1)
 		passthrough = false;
 
 	/* If passthrough mode is allowed unmask bit 0. */
