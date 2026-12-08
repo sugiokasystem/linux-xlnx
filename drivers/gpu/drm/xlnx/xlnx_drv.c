@@ -758,13 +758,28 @@ struct platform_device *xlnx_drm_pipeline_init(struct platform_device *pdev)
 	struct platform_device *master;
 	int id, ret;
 
+	/*
+	 * Reserve the id before the master is added.  platform_device_add()
+	 * probes the master synchronously -- component bind, DRM registration
+	 * -- which takes milliseconds, and two pipelines can probe at the same
+	 * time (one from the thread applying a DT overlay, one from the
+	 * deferred probe worker).  Marking the id used only after the add
+	 * returned let both pick the same one, and the loser failed for good
+	 * with a duplicate "xlnx-drm.N" in sysfs.
+	 */
+	mutex_lock(&xlnx_master_lock);
 	id = ffs(xlnx_master_ids);
+	if (id)
+		xlnx_master_ids &= ~BIT(id - 1);
+	mutex_unlock(&xlnx_master_lock);
 	if (!id)
 		return ERR_PTR(-ENOSPC);
 
 	master = platform_device_alloc("xlnx-drm", id - 1);
-	if (!master)
-		return ERR_PTR(-ENOMEM);
+	if (!master) {
+		ret = -ENOMEM;
+		goto err_id;
+	}
 
 	/*
 	 * Track the master before adding it: platform_device_add() probes the
@@ -789,7 +804,6 @@ struct platform_device *xlnx_drm_pipeline_init(struct platform_device *pdev)
 		goto err_del;
 
 	WARN_ON(master->id != id - 1);
-	xlnx_master_ids &= ~BIT(master->id);
 	return master;
 
 err_del:
@@ -798,6 +812,10 @@ err_del:
 	mutex_unlock(&xlnx_master_lock);
 err_put:
 	platform_device_put(master);
+err_id:
+	mutex_lock(&xlnx_master_lock);
+	xlnx_master_ids |= BIT(id - 1);
+	mutex_unlock(&xlnx_master_lock);
 	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(xlnx_drm_pipeline_init);
@@ -811,6 +829,7 @@ EXPORT_SYMBOL_GPL(xlnx_drm_pipeline_init);
 void xlnx_drm_pipeline_exit(struct platform_device *master)
 {
 	struct xlnx_master_entry *entry, *tmp;
+	int id = master->id;
 
 	mutex_lock(&xlnx_master_lock);
 	list_for_each_entry_safe(entry, tmp, &xlnx_master_list, list) {
@@ -821,8 +840,12 @@ void xlnx_drm_pipeline_exit(struct platform_device *master)
 	}
 	mutex_unlock(&xlnx_master_lock);
 
-	xlnx_master_ids |= BIT(master->id);
+	/* The id is free only once the device with that name is gone. */
 	platform_device_unregister(master);
+
+	mutex_lock(&xlnx_master_lock);
+	xlnx_master_ids |= BIT(id);
+	mutex_unlock(&xlnx_master_lock);
 }
 EXPORT_SYMBOL_GPL(xlnx_drm_pipeline_exit);
 
