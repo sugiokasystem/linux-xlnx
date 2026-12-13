@@ -853,7 +853,7 @@ static int xcsc_set_format(struct v4l2_subdev *subdev,
 
 	fmt->format = *__format;
 	xcsc_update_formats(xcsc);
-	dev_info(xcsc->xvip.dev, "VPSS CSC color controls reset to defaults");
+	dev_dbg(xcsc->xvip.dev, "VPSS CSC color controls reset to defaults");
 	return 0;
 }
 
