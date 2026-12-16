@@ -2,7 +2,7 @@
 
 HT-PA20 (Xilinx Zynq-7000, dual Cortex-A9, ARM 32-bit) 向けのカーネル。
 Xilinx linux-xlnx の `xlnx_rebase_v6.18_LTS` (6.18.40) を起点に、HT-PA20 用の変更を載せ、
-kernel.org stable を merge したもの (v6.18.66、続いて v6.18.67)。
+kernel.org stable を merge したもの (v6.18.66、続いて v6.18.67、v6.18.68)。
 
 - branch: `local-v6.18_LTS-htpa20` (origin: `sugiokasystem/linux-xlnx`, upstream: `xilinx` remote)
 - 前世代: `local-v6.1_LTS-htpa20` (ローカル変更は 6.1 tag `xlnx_rebase_v6.1_LTS_2023.2` より後の部分)
@@ -29,10 +29,13 @@ Xilinx のブランチは stable を merge で取り込んでいる (rebase で�
 conflict は Xilinx が手を入れたドライバに出る。conflict していない部分も自動 merge で壊れることがある
 (v6.18.66 では `xlnx_formatter_pcm.c` の IRQ ハンドラの引数、`spi-zynq-qspi.c` の括弧) ので、conflict した
 ファイルは merge 後の差分を Xilinx 版と見比べる。v6.18.67 の conflict は `drivers/usb/dwc3/dwc3-xilinx.c` だけだった
-(下記の方針どおり Xilinx 版のまま)。
+(下記の方針どおり Xilinx 版のまま)。v6.18.68 は conflict なし (Xilinx / HT-PA20 の変更と重なったのは
+`Makefile`、`dwc3-am62.c`、`dwc3/host.c`、`virtio_ring.c`、`init/main.c`、`net/ipv4/af_inet.c` で、どれも stable の変更がそのまま入った)。
 
 - `drivers/usb/dwc3` は Xilinx の v6.18.40 のまま (v6.18.41〜66 の stable の変更は入れていない。forceRM の変更が
-  Xilinx の hibernation 対応と噛み合わない。HT-PA20 ではビルドされない)。次の merge でも同じ判断が要る
+  Xilinx の hibernation 対応と噛み合わない。HT-PA20 ではビルドされない)。次の merge でも同じ判断が要る。
+  v6.18.68 の 2 件 (`host.c` の `props[7]`、`dwc3-am62.c` の remove 時の refclk 停止) は Xilinx の変更と独立で
+  conflict なく入るので取り込んだ
 - `spi-zynq-qspi.c` / `spi-cadence.c` も Xilinx 版のまま (stable の 4 バイトアドレス対応、16/32 bit 対応は入れていない)
 
 ## HT-PA20 固有の変更 (Xilinx tree との差分)
@@ -64,7 +67,7 @@ arasan の GPIO hw_reset) は 6.18 には移植していない。経緯と未解
 - `CGROUP_NET_CLASSID` は 6.18 で xt_cgroup が select しなくなったので明示している
 - MMC デバッグ用の `FAULT_INJECTION` / `FAIL_MMC_REQUEST` は外した
 - `SECCOMP` は 6.1 では off だったが有効にした (既定値 y なので defconfig には現れない)。off だと chrony (`-F 1`) が起動に失敗する
-- kernel version は `6.18.67-htpa20-YYYYMMDD` の形にする (git hash / `-dirty` / `+` を付けない)。6.1 の `.scmversion` は
+- kernel version は `6.18.68-htpa20-YYYYMMDD` の形にする (git hash / `-dirty` / `+` を付けない)。6.1 の `.scmversion` は
   6.18 では効かないので、`CONFIG_LOCALVERSION_AUTO` を無効にし、トップの `Makefile` で `export LOCALVERSION =` (空) を定義している
 
 ## 作業ルール
