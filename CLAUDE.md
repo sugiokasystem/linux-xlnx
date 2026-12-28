@@ -155,10 +155,7 @@ git remote -v
 # origin: git@github.com:sugiokasystem/linux-xlnx.git
 # xilinx: https://github.com/Xilinx/linux-xlnx.git
 
-# Create feature branch
-git checkout -b feature/my-enhancement
-
-# Make changes and commit
+# Commit on the current branch
 git commit -s -m "subsystem: description of change"
 ```
 
