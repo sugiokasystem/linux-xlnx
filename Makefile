@@ -13,8 +13,8 @@ NAME = Baby Opossum Posse
 ARCH = arm
 CROSS_COMPILE = arm-linux-gnueabihf-
 export LOADADDR = 0x200000
-export INSTALL_MOD_PATH = $(shell pwd)/../rootfs
-export INSTALL_PATH = $(shell pwd)/../rootfs/boot
+export INSTALL_MOD_PATH := $(shell pwd)/../rootfs
+export INSTALL_PATH := $(shell pwd)/../rootfs/boot
 # Set (even if empty) so that scripts/setlocalversion does not append "+"
 export LOCALVERSION =
 
