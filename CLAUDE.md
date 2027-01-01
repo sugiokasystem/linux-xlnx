@@ -52,10 +52,10 @@ conflict は Xilinx が手を入れたドライバに出る。conflict してい
 - v6.18.70 (common で merge) も conflict なし。ただし自動 merge で Xilinx 独自の `drivers/ufs/host/ufs-amd-versal2.c` が
   stable `ecfa1091155f` (`pwr_change_notify` の引数変更) と合わなくなるので、mainline `d3eba21c7170` の該当部分を入れた
 - `drivers/usb/dwc3` は Xilinx の `xlnx_rebase_v6.18_LTS_2026.2_update` (`9689a252fde0`、v6.18.60 を merge したもの) と
-  同じ内容に、v6.18.68〜70 の stable の dwc3 の変更 (`host.c` の `props[7]` と xhci ポインタの後始末、`dwc3-am62.c` の
-  remove 時の refclk 停止、`connect_mutex` の初期化位置) を足したもの。v6.18.61〜67 の stable の変更は入っていない
-  (v6.18.66 の merge で Xilinx 版のままにした。forceRM の変更が Xilinx の hibernation 対応と噛み合わない)。
-  HT-PA20 ではビルドされない。次の merge でも conflict したら Xilinx の update ブランチの解決を見る
+  同じ内容にしておく (common の `7cc2c14ab22e`。`local-v6.18_LTS-edf` も同じ)。stable の merge で dwc3 に入る変更
+  (v6.18.61 以降) は入れない: forceRM の変更などが Xilinx の hibernation 対応と噛み合わないので、Xilinx が update
+  ブランチで解決したものに合わせる。stable を merge したら `git diff xilinx/<update ブランチ> -- drivers/usb/dwc3` が
+  空であることを確認し、空でなければ Xilinx 版に戻す。HT-PA20 では dwc3 はビルドされない (`CONFIG_USB_DWC3` 無効)
 - `spi-zynq-qspi.c` / `spi-cadence.c` も Xilinx 版のまま (stable の 4 バイトアドレス対応、16/32 bit 対応は入れていない)
 
 ## HT-PA20 固有の変更 (Xilinx tree との差分)
