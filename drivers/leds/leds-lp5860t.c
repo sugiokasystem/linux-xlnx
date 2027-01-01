@@ -330,7 +330,7 @@ static int lp5860t_gpio_get(struct gpio_chip *gc, unsigned offset)
     return ret;
 }
 
-static void lp5860t_gpio_set(struct gpio_chip *gc, unsigned offset, int value)
+static void lp5860t_gpio_set_value(struct gpio_chip *gc, unsigned offset, int value)
 {
     struct lp5860t_chip *chip = gpiochip_get_data(gc);
     u8 sw, cs, bit_pos;
@@ -382,6 +382,13 @@ static void lp5860t_gpio_set(struct gpio_chip *gc, unsigned offset, int value)
 
 unlock:
     mutex_unlock(&chip->lock);
+}
+
+/* gpio_chip.set returns int in v6.18 */
+static int lp5860t_gpio_set(struct gpio_chip *gc, unsigned offset, int value)
+{
+    lp5860t_gpio_set_value(gc, offset, value);
+    return 0;
 }
 
 static int lp5860t_gpio_direction_output(struct gpio_chip *gc, unsigned offset, int value)
