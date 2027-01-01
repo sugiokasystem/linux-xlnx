@@ -55,7 +55,11 @@ conflict は Xilinx が手を入れたドライバに出る。conflict してい
   同じ内容にしておく (common の `7cc2c14ab22e`。`local-v6.18_LTS-edf` も同じ)。stable の merge で dwc3 に入る変更
   (v6.18.61 以降) は入れない: forceRM の変更などが Xilinx の hibernation 対応と噛み合わないので、Xilinx が update
   ブランチで解決したものに合わせる。stable を merge したら `git diff xilinx/<update ブランチ> -- drivers/usb/dwc3` が
-  空であることを確認し、空でなければ Xilinx 版に戻す。HT-PA20 では dwc3 はビルドされない (`CONFIG_USB_DWC3` 無効)
+  下記の 1 行だけであることを確認し、ほかに差があれば Xilinx 版に戻す。HT-PA20 では dwc3 はビルドされない (`CONFIG_USB_DWC3` 無効)
+  - 例外: `host.c` の `props[7]` (stable v6.18.68 の `fdda89bac7f1`、common の `a88aa593c314`)。`dwc3_host_init()` は
+    プロパティを最大 6 個入れるので、`props[6]` だと全部入ったとき (3.00a 以下のコアで DT に `snps,usb3_lpm_capable` と
+    `snps,usb2-lpm-disable` の両方があるとき) に終端が無くなる。Xilinx の変更と絡まない 1 行なので入れてある。
+    Xilinx の update ブランチが `props[7]` になったら、この例外は消える
 - `spi-zynq-qspi.c` / `spi-cadence.c` も Xilinx 版のまま (stable の 4 バイトアドレス対応、16/32 bit 対応は入れていない)
 
 ## HT-PA20 固有の変更 (Xilinx tree との差分)
