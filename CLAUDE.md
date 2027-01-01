@@ -2,7 +2,7 @@
 
 HT-PA20 (Xilinx Zynq-7000, dual Cortex-A9, ARM 32-bit) 向けのカーネル。
 Xilinx linux-xlnx の `xlnx_rebase_v6.18_LTS` (6.18.40) を起点に、HT-PA20 用の変更を載せ、
-kernel.org stable を merge したもの (v6.18.66、続いて v6.18.67、v6.18.68、v6.18.70)。
+kernel.org stable を merge したもの (v6.18.66、続いて v6.18.67、v6.18.68、v6.18.70、v6.18.71)。
 
 - branch: `local-v6.18_LTS-htpa20` (origin: `sugiokasystem/linux-xlnx`, upstream: `xilinx` remote)
 - 前世代: `local-v6.1_LTS-htpa20` (ローカル変更は 6.1 tag `xlnx_rebase_v6.1_LTS_2023.2` より後の部分)
@@ -17,6 +17,8 @@ xilinx/xlnx_rebase_v6.18_LTS
 
 - `common` に入れるもの: stable の merge (下記)、機種に依らない修正 (`gpio-pca953x.c` の DT alias、
   `macb_main.c` の link-up 時 TSTART、`PL_DISP` の Kconfig select、`xlnx_formatter_pcm.c` の dev_dbg)。
+  ほかの機種から移したもの (HT-PA20 では該当する経路を通らない): `gpio-xilinx.c` の DT alias、`macb_main.c` の
+  共有 MDIO 対応、`micrel.c` の KSZ9131 LED、`i2c-xiic.c` の THDDAT。
   入れたら `git merge local-v6.18_LTS-common` でこのブランチに取り込む
 - このブランチに置くもの: DTS、defconfig、トップ `Makefile` の既定値、`CLAUDE.md` / `memo.txt`、機種の方針に
   あたるドライバ変更 (`pwrseq_emmc.c`、`scsi_error.c`、`pwm_bl.c`)
@@ -51,6 +53,8 @@ conflict は Xilinx が手を入れたドライバに出る。conflict してい
 
 - v6.18.70 (common で merge) も conflict なし。ただし自動 merge で Xilinx 独自の `drivers/ufs/host/ufs-amd-versal2.c` が
   stable `ecfa1091155f` (`pwr_change_notify` の引数変更) と合わなくなるので、mainline `d3eba21c7170` の該当部分を入れた
+- v6.18.71 (common で merge) は conflict なし。Xilinx / ローカルの変更と重なったのは `drivers/edac/versalnet_edac.c` と
+  `drivers/gpu/drm/drm_edid.c` で、どちらも stable の変更がそのまま入った。dwc3 の変更は無い
 - `drivers/usb/dwc3` は Xilinx の `xlnx_rebase_v6.18_LTS_2026.2_update` (`9689a252fde0`、v6.18.60 を merge したもの) と
   同じ内容にしておく (common の `7cc2c14ab22e`。`local-v6.18_LTS-edf` も同じ)。stable の merge で dwc3 に入る変更
   (v6.18.61 以降) は入れない: forceRM の変更などが Xilinx の hibernation 対応と噛み合わないので、Xilinx が update
@@ -91,7 +95,7 @@ arasan の GPIO hw_reset) は 6.18 には移植していない。経緯と未解
 - `CGROUP_NET_CLASSID` は 6.18 で xt_cgroup が select しなくなったので明示している
 - MMC デバッグ用の `FAULT_INJECTION` / `FAIL_MMC_REQUEST` は外した
 - `SECCOMP` は 6.1 では off だったが有効にした (既定値 y なので defconfig には現れない)。off だと chrony (`-F 1`) が起動に失敗する
-- kernel version は `6.18.68-htpa20-YYYYMMDD` の形にする (git hash / `-dirty` / `+` を付けない)。6.1 の `.scmversion` は
+- kernel version は `6.18.71-htpa20-YYYYMMDD` の形にする (git hash / `-dirty` / `+` を付けない)。6.1 の `.scmversion` は
   6.18 では効かないので、`CONFIG_LOCALVERSION_AUTO` を無効にし、トップの `Makefile` で `export LOCALVERSION =` (空) を定義している
 
 ## 作業ルール
