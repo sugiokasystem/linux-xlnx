@@ -591,7 +591,7 @@ static int xgpio_probe(struct platform_device *pdev)
 
 	raw_spin_lock_init(&chip->gpio_lock);
 
-	chip->gc.base = -1;
+	chip->gc.base = of_alias_get_id(dev->of_node, "gpio");
 	chip->gc.ngpio = bitmap_weight(chip->map, 64);
 	chip->gc.parent = dev;
 	chip->gc.direction_input = xgpio_dir_in;
