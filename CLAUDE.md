@@ -2,10 +2,25 @@
 
 HT-PA20 (Xilinx Zynq-7000, dual Cortex-A9, ARM 32-bit) 向けのカーネル。
 Xilinx linux-xlnx の `xlnx_rebase_v6.18_LTS` (6.18.40) を起点に、HT-PA20 用の変更を載せ、
-kernel.org stable を merge したもの (v6.18.66、続いて v6.18.67、v6.18.68)。
+kernel.org stable を merge したもの (v6.18.66、続いて v6.18.67、v6.18.68、v6.18.70)。
 
 - branch: `local-v6.18_LTS-htpa20` (origin: `sugiokasystem/linux-xlnx`, upstream: `xilinx` remote)
 - 前世代: `local-v6.1_LTS-htpa20` (ローカル変更は 6.1 tag `xlnx_rebase_v6.1_LTS_2023.2` より後の部分)
+
+## ブランチ構成 (共通の幹 + 機種ブランチ)
+
+```
+xilinx/xlnx_rebase_v6.18_LTS
+  └─ local-v6.18_LTS-common     stable の merge と、どの機種でも挙動が変わらないドライバ修正
+       └─ local-v6.18_LTS-htpa20   このブランチ。common を merge して取り込む (rebase しない)
+```
+
+- `common` に入れるもの: stable の merge (下記)、機種に依らない修正 (`gpio-pca953x.c` の DT alias、
+  `macb_main.c` の link-up 時 TSTART、`PL_DISP` の Kconfig select、`xlnx_formatter_pcm.c` の dev_dbg)。
+  入れたら `git merge local-v6.18_LTS-common` でこのブランチに取り込む
+- このブランチに置くもの: DTS、defconfig、トップ `Makefile` の既定値、`CLAUDE.md` / `memo.txt`、機種の方針に
+  あたるドライバ変更 (`pwrseq_emmc.c`、`scsi_error.c`、`pwm_bl.c`)
+- `git diff local-v6.18_LTS-common local-v6.18_LTS-htpa20` が HT-PA20 固有の変更の全部になる
 
 ## ビルド
 
@@ -24,6 +39,8 @@ make modules_install            # -> ../rootfs/lib/modules
 
 ## stable (CVE 修正) の取り込み
 
+stable は `local-v6.18_LTS-common` に merge し、それをこのブランチに merge する (v6.18.68 までは、このブランチに
+直接 merge していた。common の v6.18.68 merge はその解決結果と同じ内容にしてある)。
 Xilinx のブランチは stable を merge で取り込んでいる (rebase ではない) ので、同じく `git merge v6.18.N` で上げる
 (tag は `git fetch --no-tags https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git refs/tags/v6.18.N:refs/tags/v6.18.N`)。
 conflict は Xilinx が手を入れたドライバに出る。conflict していない部分も自動 merge で壊れることがある
@@ -32,10 +49,13 @@ conflict は Xilinx が手を入れたドライバに出る。conflict してい
 (下記の方針どおり Xilinx 版のまま)。v6.18.68 は conflict なし (Xilinx / HT-PA20 の変更と重なったのは
 `Makefile`、`dwc3-am62.c`、`dwc3/host.c`、`virtio_ring.c`、`init/main.c`、`net/ipv4/af_inet.c` で、どれも stable の変更がそのまま入った)。
 
-- `drivers/usb/dwc3` は Xilinx の v6.18.40 のまま (v6.18.41〜66 の stable の変更は入れていない。forceRM の変更が
-  Xilinx の hibernation 対応と噛み合わない。HT-PA20 ではビルドされない)。次の merge でも同じ判断が要る。
-  v6.18.68 の 2 件 (`host.c` の `props[7]`、`dwc3-am62.c` の remove 時の refclk 停止) は Xilinx の変更と独立で
-  conflict なく入るので取り込んだ
+- v6.18.70 (common で merge) も conflict なし。ただし自動 merge で Xilinx 独自の `drivers/ufs/host/ufs-amd-versal2.c` が
+  stable `ecfa1091155f` (`pwr_change_notify` の引数変更) と合わなくなるので、mainline `d3eba21c7170` の該当部分を入れた
+- `drivers/usb/dwc3` は Xilinx の `xlnx_rebase_v6.18_LTS_2026.2_update` (`9689a252fde0`、v6.18.60 を merge したもの) と
+  同じ内容に、v6.18.68〜70 の stable の dwc3 の変更 (`host.c` の `props[7]` と xhci ポインタの後始末、`dwc3-am62.c` の
+  remove 時の refclk 停止、`connect_mutex` の初期化位置) を足したもの。v6.18.61〜67 の stable の変更は入っていない
+  (v6.18.66 の merge で Xilinx 版のままにした。forceRM の変更が Xilinx の hibernation 対応と噛み合わない)。
+  HT-PA20 ではビルドされない。次の merge でも conflict したら Xilinx の update ブランチの解決を見る
 - `spi-zynq-qspi.c` / `spi-cadence.c` も Xilinx 版のまま (stable の 4 バイトアドレス対応、16/32 bit 対応は入れていない)
 
 ## HT-PA20 固有の変更 (Xilinx tree との差分)
